@@ -34,6 +34,7 @@ const apiKeyRoutes = require("./routes/apiKeys");
 const proxyRoutes = require("./routes/proxy");
 const auditRoutes = require("./routes/audit");
 const dashboardRoutes = require("./routes/dashboard");
+const whatsappInternalRoutes = require("./routes/whatsapp");
 
 // Import auth middleware — protects routes that need login
 const { verifyToken } = require("./middleware/auth");
@@ -93,13 +94,13 @@ app.use("/api/auth", authRoutes); // Login, logout, reset password
 // PROTECTED ROUTES (login required)
 // verifyToken middleware checks JWT before allowing access
 // ─────────────────────────────────────────
-app.use("/api/users", verifyToken, userRoutes);         // User management
-app.use("/api/clinic", verifyToken, clinicRoutes);      // Clinic settings
-app.use("/api/keys", verifyToken, apiKeyRoutes);        // API key management
-app.use("/api/proxy", proxyRoutes);                     // n8n webhook proxy (mixed auth)
-app.use("/api/dashboard-data", dashboardRoutes);        // Secure proxy for n8n dashboard data (JWT check is inside the route itself)
-app.use("/api/audit", verifyToken, auditRoutes);        // Audit logs
-
+app.use("/api/users", verifyToken, userRoutes);                 // User management
+app.use("/api/clinic", verifyToken, clinicRoutes);              // Clinic settings
+app.use("/api/keys", verifyToken, apiKeyRoutes);                // API key management
+app.use("/api/proxy", proxyRoutes);                             // n8n webhook proxy (mixed auth)
+app.use("/api/dashboard-data", dashboardRoutes);                // Secure proxy for n8n dashboard data (JWT check is inside the route itself)
+app.use("/api/audit", verifyToken, auditRoutes);                // Audit logs
+app.use("/api/internal/whatsapp", whatsappInternalRoutes);      // INTERNAL ROUTES (n8n only, API-key auth inside the route, NOT JWT)
 // ─────────────────────────────────────────
 // 404 HANDLER
 // Catches any request that didn't match a route above
