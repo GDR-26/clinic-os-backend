@@ -11,6 +11,18 @@ const { sendSuccess, sendError, sendServerError, sendNotFound } = require("../ut
 const { getClientIp } = require("../middleware/audit");
 
 /**
+ * sendAccessError - Sends expected refusals (400/401/403/404) from userService
+ * with their own status. Returns false for anything else.
+ */
+const sendAccessError = (res, error) => {
+  if (error instanceof userService.UserAccessError && error.statusCode) {
+    sendError(res, error.message, error.statusCode);
+    return true;
+  }
+  return false;
+};
+
+/**
  * getUsers - GET /api/users
  */
 const getUsers = async (req, res) => {
@@ -77,12 +89,14 @@ const updateUser = async (req, res) => {
       userId: id,
       updates: req.body,
       updatedByUserId: req.user.id,
+      actor: req.user,
       clinicId: req.clinicId,
       ipAddress: getClientIp(req),
     });
 
     sendSuccess(res, "User updated successfully", { user });
   } catch (error) {
+    if (sendAccessError(res, error)) return;
     sendServerError(res, error);
   }
 };
@@ -100,11 +114,13 @@ const disableUser = async (req, res) => {
     const user = await userService.disableUser({
       userId: id,
       disabledByUserId: req.user.id,
+      actor: req.user,
       clinicId: req.clinicId,
     });
 
     sendSuccess(res, `${user.full_name}'s account has been disabled.`, { user });
   } catch (error) {
+    if (sendAccessError(res, error)) return;
     if (error.message.includes("cannot disable")) {
       return sendError(res, error.message, 403);
     }
@@ -119,14 +135,19 @@ const enableUser = async (req, res) => {
   try {
     const { id } = req.params;
 
+    const idCheck = validateUUID(id);
+    if (!idCheck.valid) return sendError(res, idCheck.message);
+
     const user = await userService.enableUser({
       userId: id,
       enabledByUserId: req.user.id,
+      actor: req.user,
       clinicId: req.clinicId,
     });
 
     sendSuccess(res, `${user.full_name}'s account has been enabled.`, { user });
   } catch (error) {
+    if (sendAccessError(res, error)) return;
     sendServerError(res, error);
   }
 };
