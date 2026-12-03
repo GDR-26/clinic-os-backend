@@ -10,6 +10,17 @@ const { bookingRateLimiter } = require("../config/rateLimit");
 const { createAuditLog, AUDIT_ACTIONS, getClientIp } = require("../middleware/audit");
 
 /**
+ * clinicForRequest - The ONLY place a controller gets a clinic ID from.
+ * - Logged-in staff routes: req.staffClinicId (set by staffClinic middleware)
+ * - Public form routes:     req.publicClinicId (set by publicClinic middleware)
+ * A logged-in request never falls back to the public clinic. Browser-supplied
+ * clinic IDs (body/query) are never used. If neither is set, this returns null
+ * and n8nService refuses the call before contacting n8n.
+ */
+const clinicForRequest = (req) =>
+  (req.user ? req.staffClinicId : req.publicClinicId) || null;
+
+/**
  * getSlots - GET /api/proxy/slots?date=YYYY-MM-DD
  */
 const getSlots = async (req, res) => {
@@ -19,7 +30,7 @@ const getSlots = async (req, res) => {
     const dateCheck = validateDate(date);
     if (!dateCheck.valid) return sendError(res, dateCheck.message);
 
-    const result = await n8nService.getAvailableSlots(date, req.clinicId);
+    const result = await n8nService.getAvailableSlots(date, clinicForRequest(req));
     sendSuccess(res, "Slots retrieved", result);
   } catch (error) {
     sendServerError(res, error);
@@ -41,13 +52,13 @@ const bookAppointment = async (req, res) => {
 
     const result = await n8nService.bookAppointment({
       name, phone, booking_time, service, mail: mail || "",
-    });
+    }, clinicForRequest(req));
 
     // Log booking
     await createAuditLog({
       action: AUDIT_ACTIONS.APPOINTMENT_BOOKED,
       userId: req.user?.id || null,
-      clinicId: req.clinicId,
+      clinicId: clinicForRequest(req),
       entityType: "appointment",
       entityId: result.bookingId || null,
       details: { name, phone, service, booking_time },
@@ -70,14 +81,14 @@ const bookAppointment = async (req, res) => {
 const digitsOnly = (v) => String(v || "").replace(/\D/g, "");
 const INELIGIBLE_STATUSES = ["cancelled", "attended", "not_attended"];
 
-const getVerifiedAppointment = async (bookingId, phone) => {
+const getVerifiedAppointment = async (bookingId, phone, clinicId) => {
   const id = String(bookingId || "").trim().toUpperCase();
   const phoneDigits = digitsOnly(phone);
   if (!id || phoneDigits.length < 10) return null;
 
   let result;
   try {
-    result = await n8nService.findAppointment(id, "");
+    result = await n8nService.findAppointment(id, "", clinicId);
   } catch (err) {
     console.error("getVerifiedAppointment lookup failed:", err.message);
     return null;
@@ -119,7 +130,7 @@ const findAppointment = async (req, res) => {
 
     // PUBLIC request (no logged-in user): require Booking ID + phone, verified server-side
     if (!req.user) {
-      const verified = bookingId && phone ? await getVerifiedAppointment(bookingId, phone) : null;
+      const verified = bookingId && phone ? await getVerifiedAppointment(bookingId, phone, clinicForRequest(req)) : null;
             if (!verified || !isEligibleAppointment(verified)) return sendSuccess(res, "Appointment found", { status: "not_found" });
       return sendSuccess(res, "Appointment found", verified);
     }
@@ -128,7 +139,7 @@ const findAppointment = async (req, res) => {
       return sendError(res, "Please provide either a Booking ID or phone number.");
     }
 
-    const result = await n8nService.findAppointment(bookingId || "", phone || "");
+    const result = await n8nService.findAppointment(bookingId || "", phone || "", clinicForRequest(req));
     sendSuccess(res, "Appointment found", result);
   } catch (error) {
     sendServerError(res, error);
@@ -145,7 +156,7 @@ const rescheduleAppointment = async (req, res) => {
     // PUBLIC request (no logged-in user): verify ownership, then use trusted values only
     if (!req.user) {
       if (!new_booking_time) return sendError(res, "new_booking_time is required.");
-      const verified = await getVerifiedAppointment(bookingId, phone);
+      const verified = await getVerifiedAppointment(bookingId, phone, clinicForRequest(req));
       if (!verified) return sendError(res, "Unable to verify this appointment. Please check your Booking ID and phone number.");
       if (!isEligibleAppointment(verified)) return sendError(res, "This appointment can no longer be changed.");
       bookingId = verified.bookingId;
@@ -159,12 +170,12 @@ const rescheduleAppointment = async (req, res) => {
 
     const result = await n8nService.rescheduleAppointment({
       bookingId, eventId, new_booking_time, phone, email: email || "",
-    });
+    }, clinicForRequest(req));
 
     await createAuditLog({
       action: AUDIT_ACTIONS.APPOINTMENT_RESCHEDULED,
       userId: req.user?.id || null,
-      clinicId: req.clinicId,
+      clinicId: clinicForRequest(req),
       entityType: "appointment",
       entityId: bookingId,
       details: { bookingId, new_booking_time },
@@ -187,7 +198,7 @@ const cancelAppointment = async (req, res) => {
 
     // PUBLIC request (no logged-in user): verify ownership, then use trusted values only
     if (!req.user) {
-      const verified = await getVerifiedAppointment(bookingId, phone);
+      const verified = await getVerifiedAppointment(bookingId, phone, clinicForRequest(req));
       if (!verified) return sendError(res, "Unable to verify this appointment. Please check your Booking ID and phone number.");
       if (!isEligibleAppointment(verified)) return sendError(res, "This appointment can no longer be changed.");
       bookingId = verified.bookingId;
@@ -213,13 +224,13 @@ const cancelAppointment = async (req, res) => {
       date: date || "",
       time: time || "",
       phone: phone || "",
-    });
+    }, clinicForRequest(req));
 
     // Log cancellation in audit table
     await createAuditLog({
       action: AUDIT_ACTIONS.APPOINTMENT_CANCELLED,
       userId: req.user?.id || null,
-      clinicId: req.clinicId,
+      clinicId: clinicForRequest(req),
       entityType: "appointment",
       entityId: bookingId,
       details: { bookingId, name, service, date, time },
@@ -254,7 +265,9 @@ const markAttendance = async (req, res) => {
     const result = await n8nService.callN8n(
       "mark-attendance",
       "POST",
-      { bookingId, action }
+      { bookingId, action },
+      {},
+      clinicForRequest(req)
     );
 
     // Log the action
@@ -263,7 +276,7 @@ const markAttendance = async (req, res) => {
         ? AUDIT_ACTIONS.ATTENDANCE_MARKED
         : AUDIT_ACTIONS.NO_SHOW_MARKED,
       userId: req.user.id,
-      clinicId: req.user.clinicId,
+      clinicId: clinicForRequest(req),
       entityType: "appointment",
       entityId: bookingId,
       details: { bookingId, action },

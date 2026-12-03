@@ -24,6 +24,16 @@ const proxyController = require("../controllers/proxyController");
 const { verifyToken } = require("../middleware/auth");
 const { requirePermission } = require("../middleware/role");
 const { bookingRateLimiter } = require("../config/rateLimit");
+const { publicClinic } = require("../middleware/publicClinic");
+const { staffClinic } = require("../middleware/staffClinic");
+
+// Clinic context (Batch 3):
+// - Public routes: the clinic is ALWAYS the configured N8N_CLINIC_ID, checked
+//   to exist and be active. Browser-supplied clinic IDs are ignored.
+// - Staff routes: the clinic is the logged-in user's own clinic (super admin:
+//   explicit ?clinicId=), and must be the configured, active clinic.
+const forPublicClinic = publicClinic();
+const forStaffClinic = staffClinic();
 
 // ─────────────────────────────────────────
 // PUBLIC ROUTES — No login required
@@ -31,19 +41,19 @@ const { bookingRateLimiter } = require("../config/rateLimit");
 // ─────────────────────────────────────────
 
 // GET /api/proxy/slots?date=YYYY-MM-DD
-router.get("/slots", proxyController.getSlots);
+router.get("/slots", forPublicClinic, proxyController.getSlots);
 
 // POST /api/proxy/book
-router.post("/book", bookingRateLimiter, proxyController.bookAppointment);
+router.post("/book", bookingRateLimiter, forPublicClinic, proxyController.bookAppointment);
 
 // POST /api/proxy/find
-router.post("/find", proxyController.findAppointment);
+router.post("/find", forPublicClinic, proxyController.findAppointment);
 
 // POST /api/proxy/reschedule
-router.post("/reschedule", proxyController.rescheduleAppointment);
+router.post("/reschedule", forPublicClinic, proxyController.rescheduleAppointment);
 
 // POST /api/proxy/cancel
-router.post("/cancel", bookingRateLimiter, proxyController.cancelAppointment);
+router.post("/cancel", bookingRateLimiter, forPublicClinic, proxyController.cancelAppointment);
 
 // ─────────────────────────────────────────
 // PROTECTED ROUTES — Login required
@@ -57,6 +67,7 @@ router.post(
   "/attendance",
   verifyToken,
   requirePermission("MARK_ATTENDANCE"),
+  forStaffClinic,
   proxyController.markAttendance
 );
 
@@ -64,6 +75,7 @@ router.post(
   "/staff-cancel",
   verifyToken,
   requirePermission("CANCEL_APPOINTMENT"),
+  forStaffClinic,
   proxyController.cancelAppointment
 );
 
@@ -71,6 +83,7 @@ router.post(
   "/staff-reschedule",
   verifyToken,
   requirePermission("RESCHEDULE_APPOINTMENT"),
+  forStaffClinic,
   proxyController.rescheduleAppointment
 );
 
