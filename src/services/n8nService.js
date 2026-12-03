@@ -24,6 +24,33 @@ if (!N8N_BASE || !N8N_API_KEY) {
   console.warn("Warning: N8N_BASE_URL or N8N_MASTER_API_KEY not set");
 }
 
+const { validateUUID } = require("../utils/validators");
+
+/**
+ * N8nClinicContextError - thrown when a call to n8n has no valid clinic.
+ * The call is stopped BEFORE anything is sent to n8n.
+ */
+class N8nClinicContextError extends Error {
+  constructor() {
+    super("n8n call blocked: missing or invalid clinic context");
+    this.name = "N8nClinicContextError";
+  }
+}
+
+// Keys a caller might use for a clinic. They are removed from caller data so
+// only the trusted clinic_id (added below) ever reaches n8n.
+const CLINIC_KEYS = ["clinic_id", "clinicId"];
+
+/**
+ * normalizeClinicId - returns the clinic UUID in lower case, or null.
+ */
+const normalizeClinicId = (clinicId) => {
+  if (typeof clinicId !== "string") return null;
+  const value = clinicId.trim().toLowerCase();
+  if (!value || !validateUUID(value).valid) return null;
+  return value;
+};
+
 /**
  * callN8n - Makes authenticated request to n8n webhook
  *
@@ -31,15 +58,35 @@ if (!N8N_BASE || !N8N_API_KEY) {
  * @param {string} method - HTTP method
  * @param {Object} body - Request body (for POST)
  * @param {Object} queryParams - URL query params (for GET)
+ * @param {string} clinicId - REQUIRED. The trusted clinic ID, decided by the
+ *                            backend (publicClinic / staffClinic middleware),
+ *                            never by the browser. Sent to n8n as clinic_id:
+ *                            in the query string for GET, in the body otherwise.
+ *                            It always overrides any clinic_id/clinicId in the
+ *                            caller's data. All other fields are kept as-is.
+ * @throws {N8nClinicContextError} if clinicId is missing or invalid
+ *                                 (nothing is sent to n8n)
  */
-const callN8n = async (path, method = "POST", body = null, queryParams = {}) => {
-  // Build URL with query params
+const callN8n = async (path, method = "POST", body = null, queryParams = {}, clinicId) => {
+  // Fail closed BEFORE contacting n8n
+  const trustedClinicId = normalizeClinicId(clinicId);
+  if (!trustedClinicId) {
+    throw new N8nClinicContextError();
+  }
+
+  const isGet = String(method).toUpperCase() === "GET";
+
+  // Build URL with query params (caller's clinic keys are dropped)
   const url = new URL(`${N8N_BASE}/${path}`);
-  Object.entries(queryParams).forEach(([key, value]) => {
+  Object.entries(queryParams || {}).forEach(([key, value]) => {
+    if (CLINIC_KEYS.includes(key)) return;
     if (value !== undefined && value !== null) {
       url.searchParams.set(key, value);
     }
   });
+  if (isGet) {
+    url.searchParams.set("clinic_id", trustedClinicId);
+  }
 
   const options = {
     method,
@@ -49,8 +96,13 @@ const callN8n = async (path, method = "POST", body = null, queryParams = {}) => 
     },
   };
 
-  if (body && method !== "GET") {
-    options.body = JSON.stringify(body);
+  if (!isGet) {
+    const cleanBody = {};
+    Object.entries(body || {}).forEach(([key, value]) => {
+      if (!CLINIC_KEYS.includes(key)) cleanBody[key] = value;
+    });
+    cleanBody.clinic_id = trustedClinicId; // set last: always wins
+    options.body = JSON.stringify(cleanBody);
   }
 
   const response = await fetch(url.toString(), options);
@@ -67,36 +119,36 @@ const callN8n = async (path, method = "POST", body = null, queryParams = {}) => 
  * getAvailableSlots - Gets available appointment slots for a date
  */
 const getAvailableSlots = async (date, clinicId) => {
-  return callN8n("get-slots", "GET", null, { date, clinicId });
+  return callN8n("get-slots", "GET", null, { date }, clinicId);
 };
 
 /**
  * bookAppointment - Creates a new appointment
  */
-const bookAppointment = async (bookingData) => {
-  return callN8n("form-book", "POST", bookingData);
+const bookAppointment = async (bookingData, clinicId) => {
+  return callN8n("form-book", "POST", bookingData, {}, clinicId);
 };
 
 /**
  * findAppointment - Finds appointment by ID or phone
  */
-const findAppointment = async (bookingId, phone) => {
-  return callN8n("form-find", "POST", { bookingId, phone });
+const findAppointment = async (bookingId, phone, clinicId) => {
+  return callN8n("form-find", "POST", { bookingId, phone }, {}, clinicId);
 };
 
 /**
  * rescheduleAppointment - Reschedules an appointment
  */
-const rescheduleAppointment = async (rescheduleData) => {
-  return callN8n("form-reschedule", "POST", rescheduleData);
+const rescheduleAppointment = async (rescheduleData, clinicId) => {
+  return callN8n("form-reschedule", "POST", rescheduleData, {}, clinicId);
 };
 
 /**
  * cancelAppointment - Cancels an appointment
  * Calls Cancel Appointment Engine WF in n8n
  */
-const cancelAppointment = async (cancelData) => {
-  return callN8n("form-cancel", "POST", cancelData);
+const cancelAppointment = async (cancelData, clinicId) => {
+  return callN8n("form-cancel", "POST", cancelData, {}, clinicId);
 };
 
 module.exports = {
@@ -105,5 +157,6 @@ module.exports = {
   bookAppointment,
   findAppointment,
   rescheduleAppointment,
-  cancelAppointment, 
+  cancelAppointment,
+  N8nClinicContextError,
 };
