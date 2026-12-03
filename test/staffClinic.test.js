@@ -322,3 +322,46 @@ test("public: configured clinic suspended -> 403; missing -> 503; db error -> 50
     }
   });
 });
+
+// ─────────────────────────────────────────
+// Hotfix: clinic IDs that are valid Postgres uuids but NOT strict RFC 4122
+// (e.g. created by hand or by a seed script). Live Smile Dental's ID is one.
+// ─────────────────────────────────────────
+const HANDMADE = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"; // version digit 'c', variant 'd'
+
+test("hotfix: non-RFC but valid uuid-shaped N8N_CLINIC_ID is accepted", async () => {
+  await withClinicEnv(HANDMADE.toUpperCase(), () => assert.equal(getConfiguredClinicId(), HANDMADE));
+  // still rejects anything that is not uuid-shaped
+  for (const bad of ["aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeee", "gggggggg-bbbb-cccc-dddd-eeeeeeeeeeee", "aaaaaaaabbbbccccddddeeeeeeeeeeee", "'" + HANDMADE + "'"]) {
+    await withClinicEnv(bad, () => assert.equal(getConfiguredClinicId(), null, bad));
+  }
+});
+
+test("hotfix: public route works with a non-RFC configured clinic", async () => {
+  await withClinicEnv(HANDMADE, async () => {
+    const db = makeDb({ clinics: { [HANDMADE]: "active" } });
+    const req = {};
+    const out = await run(publicClinic({ db }), req);
+    assert.equal(out.nextCalled, true);
+    assert.equal(req.publicClinicId, HANDMADE);
+  });
+});
+
+test("hotfix: staff and super admin work with a non-RFC configured clinic", async () => {
+  await withClinicEnv(HANDMADE, async () => {
+    const db = makeDb({ clinics: { [HANDMADE]: "active" } });
+    const req = { user: staff("doctor", HANDMADE) };
+    const out = await run(staffClinic({ db }), req);
+    assert.equal(out.nextCalled, true);
+    assert.equal(req.staffClinicId, HANDMADE);
+
+    const req2 = { user: superAdmin(), query: { clinicId: HANDMADE.toUpperCase() } };
+    const out2 = await run(staffClinic({ db }), req2);
+    assert.equal(out2.nextCalled, true);
+    assert.equal(req2.staffClinicId, HANDMADE);
+
+    // a different (also non-RFC) clinic is still refused
+    const out3 = await run(staffClinic({ db }), { user: staff("admin", "bbbbbbbb-cccc-dddd-eeee-ffffffffffff") });
+    assert.equal(out3.status, 403);
+  });
+});

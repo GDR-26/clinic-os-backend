@@ -367,3 +367,32 @@ test("email service (send-email) is unchanged: no clinic_id, own token header", 
   assert.equal(n8nCalls[0].headers["X-Webhook-Token"], process.env.N8N_EMAIL_WEBHOOK_TOKEN);
   assert.equal(n8nCalls[0].headers["X-API-Key"], undefined);
 });
+
+// ─────────────────────────────────────────
+// Hotfix: a valid Postgres uuid that is not strict RFC 4122 (like the live
+// Smile Dental ID) must work end to end.
+// ─────────────────────────────────────────
+const HANDMADE = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+test("hotfix: callN8n accepts a non-RFC uuid-shaped clinic ID", async () => {
+  await n8nService.callN8n("x-post", "POST", { a: 1 }, {}, HANDMADE.toUpperCase());
+  assert.deepEqual(n8nCalls[0].body, { a: 1, clinic_id: HANDMADE });
+});
+
+test("hotfix: /slots and /attendance work when N8N_CLINIC_ID is non-RFC", async () => {
+  process.env.N8N_CLINIC_ID = HANDMADE;
+  db.clinics[HANDMADE] = "active";
+  const prev = U.adminSmile.clinic_id;
+  U.adminSmile.clinic_id = HANDMADE;
+  try {
+    const r1 = await call("GET", "/slots", { query: "?date=2026-12-10" });
+    assert.equal(r1.status, 200);
+    const r2 = await call("POST", "/attendance", { user: U.adminSmile, body: { bookingId: "DENT-1", action: "attended" } });
+    assert.equal(r2.status, 200);
+    assert.deepEqual(n8nCalls.map((c) => c.path), ["get-slots", "mark-attendance"]);
+    assert.equal(n8nCalls[0].query.clinic_id, HANDMADE);
+    assert.equal(n8nCalls[1].body.clinic_id, HANDMADE);
+  } finally {
+    U.adminSmile.clinic_id = prev;
+  }
+});
