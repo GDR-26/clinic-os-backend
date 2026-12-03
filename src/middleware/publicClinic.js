@@ -34,23 +34,39 @@
  * ============================================================
  */
 
-const { validateUUID } = require("../utils/validators");
 const { sendError } = require("../utils/response");
+
+/**
+ * CLINIC_ID_PATTERN - the shape of a Postgres/Supabase uuid: 32 hex digits in
+ * 8-4-4-4-12 groups. Deliberately NOT the stricter RFC 4122 check used by
+ * validators.validateUUID (which also requires a version digit 1-8 and a
+ * variant digit 8/9/a/b): Postgres accepts any hex uuid, and clinic rows
+ * created by hand or by seed scripts may not carry RFC version/variant bits.
+ * A stricter check here would wrongly reject a real clinic (Batch 3 hotfix).
+ */
+const CLINIC_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * normalizeClinicId - trims and lower-cases a clinic ID.
+ * Returns null unless it is a string with the uuid shape above.
+ */
+const normalizeClinicId = (clinicId) => {
+  if (typeof clinicId !== "string") return null;
+  const value = clinicId.trim().toLowerCase();
+  if (!CLINIC_ID_PATTERN.test(value)) return null;
+  return value;
+};
 
 const UNAVAILABLE_MESSAGE =
   "Online booking is temporarily unavailable. Please contact the clinic.";
 
 /**
  * getConfiguredClinicId - Returns the validated N8N_CLINIC_ID (lower case),
- * or null if it is missing or not a valid UUID.
+ * or null if it is missing or not uuid-shaped (see CLINIC_ID_PATTERN).
  * Read at call time, so a Railway change takes effect after the redeploy.
  */
 const getConfiguredClinicId = () => {
-  const raw = process.env.N8N_CLINIC_ID;
-  if (typeof raw !== "string") return null;
-  const value = raw.trim().toLowerCase();
-  if (!value || !validateUUID(value).valid) return null;
-  return value;
+  return normalizeClinicId(process.env.N8N_CLINIC_ID);
 };
 
 /**
@@ -124,4 +140,4 @@ const publicClinic = ({ db } = {}) => {
   };
 };
 
-module.exports = { publicClinic, getConfiguredClinicId, checkClinicActive };
+module.exports = { publicClinic, getConfiguredClinicId, checkClinicActive, normalizeClinicId };

@@ -36,9 +36,12 @@
  */
 
 const { ROLES } = require("./role");
-const { validateUUID } = require("../utils/validators");
 const { sendError } = require("../utils/response");
-const { getConfiguredClinicId, checkClinicActive } = require("./publicClinic");
+const {
+  getConfiguredClinicId,
+  checkClinicActive,
+  normalizeClinicId,
+} = require("./publicClinic");
 
 const GENERIC_ERROR = "Something went wrong. Please try again.";
 
@@ -76,10 +79,11 @@ const staffClinic = ({ db } = {}) => {
             400
           );
         }
-        if (typeof supplied !== "string" || !validateUUID(supplied.trim()).valid) {
+        const normalized = normalizeClinicId(supplied);
+        if (!normalized) {
           return sendError(res, "Invalid clinicId.", 400);
         }
-        clinicId = supplied.trim().toLowerCase();
+        clinicId = normalized;
       } else {
         // Normal staff: ONLY the clinic on their authenticated account.
         if (!req.user.clinicId) {

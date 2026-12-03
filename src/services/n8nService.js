@@ -24,7 +24,8 @@ if (!N8N_BASE || !N8N_API_KEY) {
   console.warn("Warning: N8N_BASE_URL or N8N_MASTER_API_KEY not set");
 }
 
-const { validateUUID } = require("../utils/validators");
+// Same uuid-shape rule as the clinic middleware (Postgres uuid, not strict RFC)
+const { normalizeClinicId } = require("../middleware/publicClinic");
 
 /**
  * N8nClinicContextError - thrown when a call to n8n has no valid clinic.
@@ -40,16 +41,6 @@ class N8nClinicContextError extends Error {
 // Keys a caller might use for a clinic. They are removed from caller data so
 // only the trusted clinic_id (added below) ever reaches n8n.
 const CLINIC_KEYS = ["clinic_id", "clinicId"];
-
-/**
- * normalizeClinicId - returns the clinic UUID in lower case, or null.
- */
-const normalizeClinicId = (clinicId) => {
-  if (typeof clinicId !== "string") return null;
-  const value = clinicId.trim().toLowerCase();
-  if (!value || !validateUUID(value).valid) return null;
-  return value;
-};
 
 /**
  * callN8n - Makes authenticated request to n8n webhook
