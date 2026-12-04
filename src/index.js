@@ -35,6 +35,9 @@ const proxyRoutes = require("./routes/proxy");
 const auditRoutes = require("./routes/audit");
 const dashboardRoutes = require("./routes/dashboard");
 const whatsappInternalRoutes = require("./routes/whatsapp");
+const knowledgeInternalRoutes = require("./routes/knowledgeInternal");
+const knowledgeRoutes = require("./routes/knowledge");
+const { startKnowledgeWorkerIfEnabled } = require("./services/knowledgeWorker");
 
 // Import auth middleware — protects routes that need login
 const { verifyToken } = require("./middleware/auth");
@@ -100,7 +103,11 @@ app.use("/api/keys", verifyToken, apiKeyRoutes);                // API key manag
 app.use("/api/proxy", proxyRoutes);                             // n8n webhook proxy (mixed auth)
 app.use("/api/dashboard-data", dashboardRoutes);                // Secure proxy for n8n dashboard data (JWT check is inside the route itself)
 app.use("/api/audit", verifyToken, auditRoutes);                // Audit logs
+app.use("/api/internal/knowledge", knowledgeInternalRoutes);    // INTERNAL: knowledge search for n8n (API-key auth inside the route)
 app.use("/api/internal/whatsapp", whatsappInternalRoutes);      // INTERNAL ROUTES (n8n only, API-key auth inside the route, NOT JWT)
+app.use("/api/knowledge", verifyToken, knowledgeRoutes);        // Knowledge base: document upload (login required, admin/super_admin only)
+
+
 // ─────────────────────────────────────────
 // 404 HANDLER
 // Catches any request that didn't match a route above
@@ -141,5 +148,19 @@ app.listen(PORT, () => {
   console.log(`🌍 Environment: ${process.env.NODE_ENV}`);
   console.log(`📡 Health check: http://localhost:${PORT}/health\n`);
 });
+
+
+// Knowledge worker: runs ONLY when RUN_KNOWLEDGE_WORKER=true
+const knowledgeWorker = startKnowledgeWorkerIfEnabled();
+if (knowledgeWorker) {
+  const shutdown = async (signal) => {
+    console.log(`${signal} received: stopping the knowledge worker...`);
+    await knowledgeWorker.stop();
+    process.exit(0);
+  };
+  process.once("SIGTERM", () => shutdown("SIGTERM"));
+  process.once("SIGINT", () => shutdown("SIGINT"));
+}
+
 
 module.exports = app;

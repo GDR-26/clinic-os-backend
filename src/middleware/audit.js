@@ -60,6 +60,12 @@ const AUDIT_ACTIONS = {
   // Settings
   CLINIC_SETTINGS_CHANGED: "clinic.settings_changed",
   INVALID_TOKEN_ATTEMPT: "security.invalid_token",
+
+  // Knowledge base
+  KNOWLEDGE_CREATED: "knowledge.created",
+  KNOWLEDGE_UPDATED: "knowledge.updated",
+  KNOWLEDGE_DELETED: "knowledge.deleted",
+  KNOWLEDGE_REPROCESSED: "knowledge.reprocessed",
 };
 
 /**

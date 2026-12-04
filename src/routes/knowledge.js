@@ -1,0 +1,47 @@
+/**
+ * ============================================================
+ * FILE: src/routes/knowledge.js
+ * BASE PATH: /api/knowledge  (mounted in src/index.js AFTER verifyToken)
+ *
+ * ENDPOINTS (Batch 3):
+ *   POST /api/knowledge/documents/upload   multipart/form-data
+ *        field "file"  (required)  one PDF or TXT file
+ *        field "title" (optional)  a title for the document
+ *        super admins only: add  ?clinicId=<uuid>  to the URL
+ *
+ * ORDER OF CHECKS (each one only runs if the previous passed):
+ *   verifyToken (in index.js)           -> who is this?
+ *   knowledgeRateLimiter                -> too many knowledge requests?
+ *   knowledgeClinic("MANAGE_KNOWLEDGE") -> may they manage knowledge, and for
+ *                                          WHICH (active) clinic? sets req.knowledgeClinicId
+ *   knowledgeUploadRateLimiter          -> too many uploads this hour?
+ *   handleKnowledgeUpload               -> read the file (size limits)
+ *   controller.uploadDocument           -> validate, store, create document
+ *
+ * The factory (createKnowledgeRouter) lets tests plug in fake dependencies.
+ * ============================================================
+ */
+
+const express = require("express");
+const { knowledgeClinic } = require("../middleware/knowledgeClinic");
+const { handleKnowledgeUpload } = require("../middleware/knowledgeUpload");
+const { knowledgeRateLimiter, knowledgeUploadRateLimiter } = require("../config/rateLimit");
+const knowledgeController = require("../controllers/knowledgeController");
+
+const createKnowledgeRouter = ({
+  db,
+  controller = knowledgeController,
+  limiters = { general: knowledgeRateLimiter, upload: knowledgeUploadRateLimiter },
+  upload = handleKnowledgeUpload,
+} = {}) => {
+  const router = express.Router();
+  const manageKnowledge = knowledgeClinic("MANAGE_KNOWLEDGE", db ? { db } : undefined);
+
+  router.use(limiters.general);
+  router.post("/documents/upload", manageKnowledge, limiters.upload, upload, controller.uploadDocument);
+
+  return router;
+};
+
+module.exports = createKnowledgeRouter();
+module.exports.createKnowledgeRouter = createKnowledgeRouter;
