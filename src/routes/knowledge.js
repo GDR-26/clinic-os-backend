@@ -9,6 +9,12 @@
  *        field "title" (optional)  a title for the document
  *        super admins only: add  ?clinicId=<uuid>  to the URL
  *
+ *   DELETE /api/knowledge/documents/:documentId   (RAG Phase 2)
+ *        deletes one document of the user's clinic: its chunks, jobs and
+ *        stored file. 404 if it is not in that clinic.
+ *        super admins only: add  ?clinicId=<uuid>  to the URL
+ *        checks: verifyToken -> knowledgeRateLimiter -> knowledgeClinic("MANAGE_KNOWLEDGE")
+ *
  * ORDER OF CHECKS (each one only runs if the previous passed):
  *   verifyToken (in index.js)           -> who is this?
  *   knowledgeRateLimiter                -> too many knowledge requests?
@@ -39,6 +45,7 @@ const createKnowledgeRouter = ({
 
   router.use(limiters.general);
   router.post("/documents/upload", manageKnowledge, limiters.upload, upload, controller.uploadDocument);
+  router.delete("/documents/:documentId", manageKnowledge, controller.deleteDocument);
 
   return router;
 };

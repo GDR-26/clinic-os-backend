@@ -1,7 +1,8 @@
 /**
  * ============================================================
  * FILE: src/controllers/knowledgeController.js
- * PURPOSE: HTTP handlers for the knowledge base. (Batch 3: upload only.)
+ * PURPOSE: HTTP handlers for the knowledge base: upload (Batch 3) and
+ *          delete (RAG Phase 2, src/services/knowledgeDeleteService.js).
  *
  * WHY THIS FILE EXISTS:
  * Controllers turn an HTTP request into a service call and the result into a
@@ -27,10 +28,15 @@
 
 const { sendSuccess, sendError } = require("../utils/response");
 const { KnowledgeUploadError, getDefaultService } = require("../services/knowledgeUploadService");
+const {
+  KnowledgeDeleteError,
+  getDefaultService: getDefaultDeleteService,
+} = require("../services/knowledgeDeleteService");
 
-const createKnowledgeController = ({ service, audit } = {}) => {
+const createKnowledgeController = ({ service, deleteService, audit } = {}) => {
   // Loaded when first needed, so tests can inject fakes and never need Supabase credentials
   const getService = () => service || getDefaultService();
+  const getDeleteService = () => deleteService || getDefaultDeleteService();
   const getAudit = () => audit || require("../middleware/audit");
 
   const uploadDocument = async (req, res) => {
@@ -81,7 +87,53 @@ const createKnowledgeController = ({ service, audit } = {}) => {
     }
   };
 
-  return { uploadDocument };
+  /**
+   * deleteDocument - DELETE /api/knowledge/documents/:documentId
+   * The clinic comes ONLY from req.knowledgeClinicId. The audit entry holds the
+   * document id and what happened to the stored file, never a title or text.
+   */
+  const deleteDocument = async (req, res) => {
+    try {
+      const result = await getDeleteService().deleteDocument({
+        clinicId: req.knowledgeClinicId, // the ONLY source of the clinic
+        documentId: req.params.documentId,
+      });
+
+      // The delete is permanent and already done: an audit failure must never
+      // turn it into an error answer. It is logged (by name only) instead.
+      try {
+        const { AUDIT_ACTIONS, createAuditLog, getClientIp } = getAudit();
+        const pending = createAuditLog({
+          action: AUDIT_ACTIONS.KNOWLEDGE_DELETED,
+          userId: req.user.id,
+          clinicId: req.knowledgeClinicId,
+          entityType: "knowledge_document",
+          entityId: result.documentId,
+          details: { stored_file: result.file }, // never a title or document text
+          ipAddress: getClientIp(req),
+        });
+        if (pending && typeof pending.catch === "function") {
+          pending.catch((auditErr) => console.error("Knowledge delete: audit log failed:", auditErr && auditErr.name));
+        }
+      } catch (auditErr) {
+        console.error("Knowledge delete: audit log failed:", auditErr && auditErr.name);
+      }
+
+      const message =
+        result.file === "queued"
+          ? "Document deleted. Its stored file could not be removed yet and is queued for clean-up."
+          : "Document deleted.";
+      return sendSuccess(res, message, {
+        document: { id: result.documentId, deleted: true, stored_file: result.file },
+      });
+    } catch (err) {
+      if (err instanceof KnowledgeDeleteError) return sendError(res, err.message, err.status);
+      console.error("Knowledge delete failed:", err && err.name);
+      return sendError(res, "The document could not be deleted. Please try again.", 500);
+    }
+  };
+
+  return { uploadDocument, deleteDocument };
 };
 
 const defaultController = createKnowledgeController();
