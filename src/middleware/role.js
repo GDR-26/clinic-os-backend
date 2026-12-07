@@ -49,6 +49,10 @@ const PERMISSIONS = {
   // API key management
   MANAGE_API_KEYS: [ROLES.SUPER_ADMIN, ROLES.ADMIN],
 
+  // Knowledge base (documents, FAQs, uploads, retrieval test)
+  VIEW_KNOWLEDGE: [ROLES.SUPER_ADMIN, ROLES.ADMIN],
+  MANAGE_KNOWLEDGE: [ROLES.SUPER_ADMIN, ROLES.ADMIN],
+
   // Audit logs
   VIEW_AUDIT_LOGS: [ROLES.SUPER_ADMIN, ROLES.ADMIN],
 

@@ -40,7 +40,7 @@ const corsOptions = {
   },
 
   // Which HTTP methods are allowed
-  methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
 
   // Which headers the frontend can send
   allowedHeaders: ["Content-Type", "Authorization", "X-API-Key"],

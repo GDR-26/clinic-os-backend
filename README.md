@@ -156,6 +156,19 @@ GET /api/audit              → View audit logs
 
 ---
 
+### Knowledge Base (Admin / Super Admin)
+```
+POST   /api/knowledge/documents/upload        → Upload one PDF or TXT (form field "file", optional "title")
+DELETE /api/knowledge/documents/:documentId   → Permanently delete a document, its chunks and its stored file
+```
+The clinic always comes from the login. Super admins must add `?clinicId=<clinic id>`.
+
+### Internal (n8n only, header `x-replyo-internal-key`, no login)
+```
+POST /api/internal/knowledge/retrieve        → Search one clinic's knowledge  { clinic_id, query }
+POST /api/internal/whatsapp/resolve-clinic   → WhatsApp phone number id → clinic id
+```
+
 ## Roles & Permissions
 
 | Action | Super Admin | Admin | Doctor | Receptionist |
