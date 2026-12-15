@@ -159,9 +159,14 @@ GET /api/audit              → View audit logs
 ### Knowledge Base (Admin / Super Admin)
 ```
 POST   /api/knowledge/documents/upload        → Upload one PDF or TXT (form field "file", optional "title")
+GET    /api/knowledge/documents               → List this clinic's documents (?limit=1-100, ?offset=0). Safe fields only
+POST   /api/knowledge/documents/:documentId/retry → Re-queue a FAILED document for processing (adds one job)
 DELETE /api/knowledge/documents/:documentId   → Permanently delete a document, its chunks and its stored file
 ```
 The clinic always comes from the login. Super admins must add `?clinicId=<clinic id>`.
+The list never returns the stored file path, the document text, its hash or user ids. Retry only works on a
+document that failed and has no chunks; anything else answers 409. Both need the two SQL functions
+`list_knowledge_documents` and `retry_knowledge_document` to exist in Supabase.
 
 ### Internal (n8n only, header `x-replyo-internal-key`, no login)
 ```
