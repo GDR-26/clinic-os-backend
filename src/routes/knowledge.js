@@ -9,6 +9,16 @@
  *        field "title" (optional)  a title for the document
  *        super admins only: add  ?clinicId=<uuid>  to the URL
  *
+ *   GET /api/knowledge/documents?limit=&offset=   (RAG Phase 4)
+ *        lists the user's clinic's documents with their processing status.
+ *        super admins only: add  ?clinicId=<uuid>  to the URL
+ *        checks: verifyToken -> knowledgeRateLimiter -> knowledgeClinic("VIEW_KNOWLEDGE")
+ *
+ *   POST /api/knowledge/documents/:documentId/retry   (RAG Phase 4)
+ *        re-runs processing for a document whose status is "failed" (409 otherwise).
+ *        super admins only: add  ?clinicId=<uuid>  to the URL
+ *        checks: verifyToken -> knowledgeRateLimiter -> knowledgeClinic("MANAGE_KNOWLEDGE")
+ *
  *   DELETE /api/knowledge/documents/:documentId   (RAG Phase 2)
  *        deletes one document of the user's clinic: its chunks, jobs and
  *        stored file. 404 if it is not in that clinic.
@@ -42,9 +52,12 @@ const createKnowledgeRouter = ({
 } = {}) => {
   const router = express.Router();
   const manageKnowledge = knowledgeClinic("MANAGE_KNOWLEDGE", db ? { db } : undefined);
+  const viewKnowledge = knowledgeClinic("VIEW_KNOWLEDGE", db ? { db } : undefined);
 
   router.use(limiters.general);
   router.post("/documents/upload", manageKnowledge, limiters.upload, upload, controller.uploadDocument);
+  router.get("/documents", viewKnowledge, controller.listDocuments);
+  router.post("/documents/:documentId/retry", manageKnowledge, controller.retryDocument);
   router.delete("/documents/:documentId", manageKnowledge, controller.deleteDocument);
 
   return router;

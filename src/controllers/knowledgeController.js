@@ -1,8 +1,9 @@
 /**
  * ============================================================
  * FILE: src/controllers/knowledgeController.js
- * PURPOSE: HTTP handlers for the knowledge base: upload (Batch 3) and
- *          delete (RAG Phase 2, src/services/knowledgeDeleteService.js).
+ * PURPOSE: HTTP handlers for the knowledge base: upload (Batch 3),
+ *          delete (RAG Phase 2, src/services/knowledgeDeleteService.js),
+ *          list and retry (RAG Phase 4, src/services/knowledgeListService.js).
  *
  * WHY THIS FILE EXISTS:
  * Controllers turn an HTTP request into a service call and the result into a
@@ -32,11 +33,16 @@ const {
   KnowledgeDeleteError,
   getDefaultService: getDefaultDeleteService,
 } = require("../services/knowledgeDeleteService");
+const {
+  KnowledgeListError,
+  getDefaultService: getDefaultListService,
+} = require("../services/knowledgeListService");
 
-const createKnowledgeController = ({ service, deleteService, audit } = {}) => {
+const createKnowledgeController = ({ service, deleteService, listService, audit } = {}) => {
   // Loaded when first needed, so tests can inject fakes and never need Supabase credentials
   const getService = () => service || getDefaultService();
   const getDeleteService = () => deleteService || getDefaultDeleteService();
+  const getListService = () => listService || getDefaultListService();
   const getAudit = () => audit || require("../middleware/audit");
 
   const uploadDocument = async (req, res) => {
@@ -133,7 +139,69 @@ const createKnowledgeController = ({ service, deleteService, audit } = {}) => {
     }
   };
 
-  return { uploadDocument, deleteDocument };
+  /**
+   * listDocuments - GET /api/knowledge/documents?limit=&offset=
+   * The clinic comes ONLY from req.knowledgeClinicId. Read-only: no audit entry.
+   */
+  const listDocuments = async (req, res) => {
+    try {
+      const result = await getListService().listDocuments({
+        clinicId: req.knowledgeClinicId, // the ONLY source of the clinic
+        limit: req.query && req.query.limit,
+        offset: req.query && req.query.offset,
+      });
+      return sendSuccess(res, "Documents loaded.", result);
+    } catch (err) {
+      if (err instanceof KnowledgeListError) return sendError(res, err.message, err.status);
+      console.error("Knowledge list failed:", err && err.name);
+      return sendError(res, "The documents could not be loaded. Please try again.", 500);
+    }
+  };
+
+  /**
+   * retryDocument - POST /api/knowledge/documents/:documentId/retry
+   * Queues a new processing job for a document whose status is "failed".
+   * The audit entry holds only the document id and the new job id.
+   */
+  const retryDocument = async (req, res) => {
+    try {
+      const result = await getListService().retryDocument({
+        clinicId: req.knowledgeClinicId, // the ONLY source of the clinic
+        documentId: req.params.documentId,
+      });
+
+      // The job is already queued: an audit failure must not turn that into an error answer.
+      try {
+        const { AUDIT_ACTIONS, createAuditLog, getClientIp } = getAudit();
+        const pending = createAuditLog({
+          action: AUDIT_ACTIONS.KNOWLEDGE_REPROCESSED,
+          userId: req.user.id,
+          clinicId: req.knowledgeClinicId,
+          entityType: "knowledge_document",
+          entityId: result.documentId,
+          details: { via: "retry", job_id: result.jobId },
+          ipAddress: getClientIp(req),
+        });
+        if (pending && typeof pending.catch === "function") {
+          pending.catch((auditErr) => console.error("Knowledge retry: audit log failed:", auditErr && auditErr.name));
+        }
+      } catch (auditErr) {
+        console.error("Knowledge retry: audit log failed:", auditErr && auditErr.name);
+      }
+
+      return sendSuccess(
+        res,
+        "Processing restarted. It will be ready to use once processing finishes.",
+        { document: { id: result.documentId, status: "processing", job_id: result.jobId } }
+      );
+    } catch (err) {
+      if (err instanceof KnowledgeListError) return sendError(res, err.message, err.status);
+      console.error("Knowledge retry failed:", err && err.name);
+      return sendError(res, "The document could not be retried. Please try again.", 500);
+    }
+  };
+
+  return { uploadDocument, deleteDocument, listDocuments, retryDocument };
 };
 
 const defaultController = createKnowledgeController();
