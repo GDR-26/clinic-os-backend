@@ -9,7 +9,8 @@
  *   2. get_knowledge_job_source       -> what to process (text, or the PDF's storage path)
  *   3. PDF: download from the private bucket and check the file's SHA-256;
  *      text: use the stored text and check its SHA-256
- *   4. extractText (PDF only) + chunkText   (existing services, reused)
+ *   4. extractText (PDF only) + chunkTextBySections (one topic per chunk; the heading is
+ *      added to the EMBEDDING input only, never to the stored text)
  *   5. chunk count check (KNOWLEDGE_MAX_CHUNKS) BEFORE any paid API call
  *   6. embeddingService.embed         -> OpenAI vectors (1536 numbers each)
  *   7. complete_knowledge_job         -> saves ALL chunks and makes the document
@@ -128,7 +129,7 @@ const sha256Hex = (data) => crypto.createHash("sha256").update(data).digest("hex
  * @param {Object} deps.db            - Supabase client (rpc + storage)
  * @param {Object} deps.embedder      - { embed(texts, {signal}) }
  * @param {Function} deps.extractText - documentProcessor.extractText
- * @param {Function} deps.chunkText   - chunkingService.chunkText
+ * @param {Function} deps.chunkText   - chunkingService.chunkTextBySections (or chunkText); may add `embed_text`
  * @param {Object} [deps.config]      - readWorkerConfig() result (tests override)
  * @param {Object} [deps.log]
  * @param {string} [deps.workerId]
@@ -289,7 +290,8 @@ const createKnowledgeWorker = ({
   const makeEmbeddings = async (chunks) => {
     let vectors;
     try {
-      vectors = await embedder.embed(chunks.map((c) => c.content), { signal: abortController.signal });
+      // embed_text = section heading + content (set by chunkTextBySections); plain chunkers only give content
+      vectors = await embedder.embed(chunks.map((c) => (typeof c.embed_text === "string" && c.embed_text ? c.embed_text : c.content)), { signal: abortController.signal });
     } catch (e) {
       if (abortController.signal.aborted) throw FAIL.STOPPED();
       if (e && e.name === "EmbeddingError") throw new ProcessingFailure(e.code, e.message, !e.retryable);
@@ -501,7 +503,7 @@ const startKnowledgeWorkerIfEnabled = (env = process.env, overrides = {}) => {
       db: overrides.db || require("../config/supabase"),
       embedder: overrides.embedder || require("./embeddingService").createEmbeddingServiceFromEnv(env),
       extractText: overrides.extractText || require("./documentProcessor").extractText,
-      chunkText: overrides.chunkText || require("./chunkingService").chunkText,
+      chunkText: overrides.chunkText || require("./chunkingService").chunkTextBySections,
       config,
       log,
     };

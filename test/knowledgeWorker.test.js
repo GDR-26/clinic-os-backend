@@ -22,7 +22,7 @@ const crypto = require("node:crypto");
 const { createKnowledgeWorker, startKnowledgeWorkerIfEnabled, readWorkerConfig } = require("../src/services/knowledgeWorker");
 const { EmbeddingError } = require("../src/services/embeddingService");
 const { extractText, DocumentProcessingError } = require("../src/services/documentProcessor");
-const { chunkText } = require("../src/services/chunkingService");
+const { chunkText, chunkTextBySections } = require("../src/services/chunkingService");
 
 const uid = () => crypto.randomUUID();
 const sha256 = (d) => crypto.createHash("sha256").update(d).digest("hex");
@@ -904,5 +904,30 @@ test("18. logs and stored error messages never contain document text, file paths
     assert.ok(!everything.includes("sk-"), `${s.name}: key leaked`);
     assert.ok(!/source\.pdf/.test(everything), `${s.name}: a file path leaked`);
     assert.ok(!everything.includes(CLINIC_A), `${s.name}: clinic id in logs`);
+  }
+});
+// ═════════════════════════════════════════
+// 20  Section-aware chunks (2026-12-16): the heading goes to the embedding, never to the database
+// ═════════════════════════════════════════
+test("20. with the section chunker: embedding input = heading + content for continuation chunks; the saved payload is unchanged", async () => {
+  const body = (topic, n) => Array.from({ length: n }, (_, i) => `The ${topic} explanation sentence number ${i} gives the patient clear and calm information.`).join(" ");
+  const longBody = Array.from({ length: 10 }, (_, i) => body(`long${i}`, 6)).join("\n\n");
+  const text = [`ALPHA TOPIC\n\n${body("alpha", 8)}`, `THE LONG TOPIC\n\n${longBody}`, `OMEGA TOPIC\n\n${body("omega", 8)}`].join("\n\n");
+  const { worker, db, embedder } = makeWorker({ chunkText: chunkTextBySections });
+  addJob(db, { type: "faq", content: text });
+  await worker.runOnce();
+  const sent = embedder.calls[0];
+  const saved = db.state.completed[0].p_chunks;
+  assert.equal(sent.length, saved.length, "one embedding input per saved chunk");
+  const continuation = saved.map((c, i) => ({ c, s: sent[i] })).filter(({ c }) => /long\d/.test(c.content) && !c.content.startsWith("THE LONG TOPIC"));
+  assert.ok(continuation.length >= 1, "the long section has continuation chunks");
+  for (const { c, s } of continuation) {
+    assert.ok(s.startsWith("THE LONG TOPIC\n"), "embedding input carries the section heading");
+    assert.ok(s.endsWith(c.content));
+  }
+  for (const c of saved) {
+    assert.equal("embed_text" in c, false, "embed_text is never sent to the database");
+    assert.deepEqual(Object.keys(c).sort(), ["chunk_index", "content", "embedding", "metadata", "source_hash", "token_count"]);
+    assert.deepEqual(Object.keys(c.metadata).sort(), ["char_end", "char_start", "estimator", "overlap_chars"]);
   }
 });
