@@ -17,7 +17,7 @@ const router = express.Router();
 
 const authController = require("../controllers/authController");
 const { verifyToken } = require("../middleware/auth");
-const { loginRateLimiter, passwordResetRateLimiter } = require("../config/rateLimit");
+const { loginRateLimiter, passwordResetRateLimiter, changePasswordRateLimiter } = require("../config/rateLimit");
 
 // ─────────────────────────────────────────
 // PUBLIC ROUTES (no login required)
@@ -50,5 +50,9 @@ router.post("/logout", verifyToken, authController.logout);
 // GET /api/auth/me
 // Returns current user info
 router.get("/me", verifyToken, authController.getMe);
+
+// POST /api/auth/change-password
+// Needs the current password; signs out every session afterwards
+router.post("/change-password", verifyToken, changePasswordRateLimiter, authController.changePassword);
 
 module.exports = router;
