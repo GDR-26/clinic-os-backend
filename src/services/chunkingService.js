@@ -441,13 +441,13 @@ const classifyHeadingLine = (line) => {
   const t = line.trim();
   const no = { heading: false, uncased: false };
   if (t.length < 3 || t.length > MAX_HEADING_CHARS) return no;
-  if (/^#{1,6}\s+\S/.test(t)) return { heading: true, uncased: false };
+  if (/^#{1,6}\s+\S/.test(t)) return { heading: true, uncased: false, allCaps: false };
   if (!/\p{L}/u.test(t)) return no;
   if (/[.!?;,।。]$/u.test(t)) return no; // ends like a sentence
   if (/^(?:[-*•–]\s|\d+[.)]\s)/u.test(t)) return no; // list item
   const hasUpper = /\p{Lu}/u.test(t);
   const hasLower = /\p{Ll}/u.test(t);
-  if (hasUpper && !hasLower) return { heading: true, uncased: false }; // ALL CAPS ("EMERGENCIES: WHEN TO CALL")
+  if (hasUpper && !hasLower) return { heading: true, uncased: false, allCaps: true }; // ALL CAPS ("EMERGENCIES: WHEN TO CALL")
   if (/:\s*\S/.test(t)) return no; // "Language: English" is a key/value line, not a heading
   if (hasUpper && hasLower) {
     const words = t.split(/\s+/).length;
@@ -460,8 +460,9 @@ const classifyHeadingLine = (line) => {
 
 /**
  * findSections - Finds the headings of CLEANED text and returns the sections.
- * A heading line must come after a blank line (or at the very start) and must
- * be followed by body text (directly, or after one blank line).
+ * A heading line must come after a blank line (or at the very start), or, if it is
+ * ALL CAPS, straight after a line that ends a sentence (PDF text has no blank lines),
+ * and must be followed by body text (directly, or after one blank line).
  * @param {string} cleaned - output of cleanText
  * @returns {{ s: number, e: number, heading: string|null }[]} sections in order, covering all text
  *   (text before the first heading is a section with heading null); [] if too few headings
@@ -476,9 +477,14 @@ const findSections = (cleaned) => {
   const blank = (i) => i < 0 || i >= lines.length || lines[i].text.trim() === "";
   const starts = [];
   for (let i = 0; i < lines.length; i++) {
-    if (blank(i) || !blank(i - 1) && i !== 0) continue; // needs a blank line before it (or start of text)
+    if (blank(i)) continue;
     const cls = classifyHeadingLine(lines[i].text);
     if (!cls.heading) continue;
+    // Normally a heading needs a blank line before it (or the start of the text). PDF text usually has NO
+    // blank lines, so an ALL CAPS heading is also accepted straight after a line that ends a sentence.
+    const afterBlank = i === 0 || blank(i - 1);
+    const afterSentence = i > 0 && cls.allCaps === true && /[.!?:)\u0964\u3002]$/u.test(lines[i - 1].text.trim());
+    if (!afterBlank && !afterSentence) continue;
     const nextIsBody = !blank(i + 1) || (blank(i + 1) && !blank(i + 2) && i + 2 < lines.length);
     if (!nextIsBody) continue;
     if (cls.uncased && !(blank(i + 1) && blank(i - 1))) continue; // uncased scripts: blank lines on both sides

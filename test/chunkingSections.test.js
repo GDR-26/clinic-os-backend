@@ -221,3 +221,36 @@ test("S16. sample policies document: the 15-minute late rule and the knocked-out
   const tooth = chunks.find((c) => /within 30 minutes/.test(c.content));
   assert.ok(tooth && tooth.content.startsWith("KNOCKED-OUT TOOTH"));
 });
+
+// ═════════════════════════════════════════
+// PDF text (found 2026-12-16): extracted PDF text has NO blank lines, so headings are not
+// preceded by a blank line. ALL CAPS headings must still be found.
+// ═════════════════════════════════════════
+test("S17. PDF-style text (no blank lines): ALL CAPS headings after a sentence end split the sections", () => {
+  const oneLine = (topic) => para(topic, 6);
+  const pdfLike = ["A short introduction to this document.", "FIRST TOPIC", oneLine("first"), "SECOND TOPIC", oneLine("second"), "THIRD TOPIC", oneLine("third")].join("\n");
+  const secs = findSections(cleanText(pdfLike));
+  assert.deepEqual(secs.map((s) => s.heading), [null, "FIRST TOPIC", "SECOND TOPIC", "THIRD TOPIC"]);
+  const chunks = chunkTextBySections(pdfLike);
+  assertValid(pdfLike, chunks);
+  assert.ok(chunks.some((c) => c.content.startsWith("SECOND TOPIC") && !/first|third/.test(c.content)));
+});
+
+test("S18. PDF-style text: a Title Case line without a blank line before it is NOT a heading, and an ALL CAPS line in the middle of a sentence is not either", () => {
+  const text = ["Intro sentence ends here.", "Appointment Policy", para("policy", 4), "More text without a heading", para("more", 4), "Last words here."].join("\n");
+  assert.equal(findSections(cleanText(text)).length, 0);
+  const midSentence = "We accept UPI and\nCARD\npayments at the front desk. " + para("x", 3) + "\nOTHER\n" + para("y", 3);
+  assert.equal(findSections(cleanText(midSentence)).length, 0, "an ALL CAPS line after a line that does not end a sentence is kept inside its paragraph");
+});
+
+test("S19. the real text extracted from the sample policies PDF is split into one chunk per topic", () => {
+  const text = fixture("sample-policies-pdf-extracted.txt");
+  const chunks = chunkTextBySections(text);
+  assertValid(text, chunks);
+  assert.equal(findSections(cleanText(text)).length, 14);
+  assert.ok(chunks.length >= 9, `expected at least 9 chunks, got ${chunks.length}`);
+  const tooth = chunks.find((c) => /within 30 minutes/.test(c.content));
+  assert.ok(tooth && tooth.content.startsWith("KNOCKED-OUT TOOTH"));
+  const late = chunks.find((c) => /more than 15 minutes late/.test(c.content));
+  assert.ok(late && /LATE ARRIVAL/.test(late.content) && !/KNOCKED-OUT|PRIVACY/.test(late.content));
+});
