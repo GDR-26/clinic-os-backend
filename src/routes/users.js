@@ -18,5 +18,6 @@ router.post("/", userController.createUser);        // POST create user
 router.put("/:id", userController.updateUser);      // PUT update user
 router.put("/:id/disable", userController.disableUser); // PUT disable
 router.put("/:id/enable", userController.enableUser);   // PUT enable
+router.post("/:id/resend-invite", userController.resendInvite); // POST new "Set your password" link
 
 module.exports = router;

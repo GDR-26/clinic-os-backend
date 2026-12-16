@@ -122,10 +122,11 @@ GET  /api/auth/me               → Get current user
 ### Users (Admin only)
 ```
 GET    /api/users             → List clinic users
-POST   /api/users             → Create user
+POST   /api/users             → Create user (emails a one-time "Set your password" link, never a password)
 PUT    /api/users/:id         → Update user
 PUT    /api/users/:id/disable → Disable account
 PUT    /api/users/:id/enable  → Enable account
+POST   /api/users/:id/resend-invite → Email a new "Set your password" link
 ```
 
 ### Clinic (Authenticated)

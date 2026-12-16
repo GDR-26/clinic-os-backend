@@ -9,7 +9,7 @@
  *
  * Emails sent:
  * - Password reset link
- * - Account welcome email
+ * - Staff invite ("Set your password" link)
  * - Security alerts
  * ============================================================
  */
@@ -50,6 +50,19 @@ const sendEmail = async ({ to, subject, html }) => {
 };
 
 /**
+ * escapeHtml - makes text safe to put inside an HTML email.
+ * Staff names are typed by people, so "<b>" or a fake link in a name must
+ * show as plain text, never as HTML.
+ */
+const escapeHtml = (value) =>
+  String(value == null ? "" : value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+
+/**
  * sendPasswordResetEmail - Sends password reset link
  */
 const sendPasswordResetEmail = async ({ to, name, resetUrl, expiresInHours }) => {
@@ -60,7 +73,7 @@ const sendPasswordResetEmail = async ({ to, name, resetUrl, expiresInHours }) =>
       </div>
       <div style="background: #f9f9f9; padding: 32px; border-radius: 0 0 8px 8px;">
         <h2 style="color: #1a1a2e;">Password Reset Request</h2>
-        <p>Hi ${name},</p>
+        <p>Hi ${escapeHtml(name)},</p>
         <p>We received a request to reset your password. Click the button below to set a new password:</p>
         <div style="text-align: center; margin: 32px 0;">
           <a href="${resetUrl}"
@@ -89,37 +102,47 @@ const sendPasswordResetEmail = async ({ to, name, resetUrl, expiresInHours }) =>
 };
 
 /**
- * sendWelcomeEmail - Sends welcome email to new users
+ * sendInviteEmail - "Set your password" email for a new staff member.
+ * Replaces the old welcome email that contained a temporary password.
+ * The link is one-time and expires; we never email a password.
  */
-const sendWelcomeEmail = async ({ to, name, role, loginUrl, tempPassword }) => {
+const sendInviteEmail = async ({ to, name, role, setPasswordUrl, expiresInHours }) => {
+  const safeName = escapeHtml(name);
+  const safeRole = escapeHtml(role);
+  const safeUrl = escapeHtml(setPasswordUrl);
   const html = `
     <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
       <div style="background: #00897B; padding: 24px; text-align: center; border-radius: 8px 8px 0 0;">
-        <h1 style="color: white; margin: 0;">🦷 Smile Dental</h1>
+        <h1 style="color: white; margin: 0;">Smile Dental</h1>
       </div>
       <div style="background: #f9f9f9; padding: 32px; border-radius: 0 0 8px 8px;">
-        <h2 style="color: #1a1a2e;">Welcome to Smile Dental! 👋</h2>
-        <p>Hi ${name},</p>
-        <p>Your account has been created with the role: <strong>${role}</strong></p>
-        <div style="background: #E0F2F1; border: 1px solid #B2DFDB; border-radius: 8px; padding: 16px; margin: 16px 0;">
-          <p style="margin: 0;"><strong>Email:</strong> ${to}</p>
-          <p style="margin: 8px 0 0;"><strong>Temporary Password:</strong> ${tempPassword}</p>
-        </div>
-        <p style="color: #E65100; font-weight: bold;">⚠️ Please use this password to log in below. If you'd like it changed, contact your clinic admin.</p>
-        <div style="text-align: center; margin: 24px 0;">
-          <a href="${loginUrl}"
+        <h2 style="color: #1a1a2e;">You have been added to the team</h2>
+        <p>Hi ${safeName},</p>
+        <p>An account has been created for you with the role: <strong>${safeRole}</strong>.</p>
+        <p>Click the button below to choose your own password:</p>
+        <div style="text-align: center; margin: 32px 0;">
+          <a href="${safeUrl}"
              style="background: #00897B; color: white; padding: 14px 28px;
-                    text-decoration: none; border-radius: 8px; font-weight: bold;">
-            Login Now
+                    text-decoration: none; border-radius: 8px; font-weight: bold; font-size: 16px;">
+            Set your password
           </a>
         </div>
+        <p style="color: #666; font-size: 14px;">
+          This link works once and expires in ${Number(expiresInHours)} hours.
+          If it has expired, ask your clinic admin to resend the invite.
+          If you were not expecting this email, you can ignore it.
+        </p>
+        <p style="color: #666; font-size: 12px; margin-top: 24px;">
+          If the button doesn't work, copy this link:<br>
+          <a href="${safeUrl}" style="color: #00897B;">${safeUrl}</a>
+        </p>
       </div>
     </div>
   `;
 
   await sendEmail({
     to,
-    subject: "Welcome to Smile Dental — Your Account Details",
+    subject: "Set your password for Smile Dental",
     html,
   });
 };
@@ -127,5 +150,6 @@ const sendWelcomeEmail = async ({ to, name, role, loginUrl, tempPassword }) => {
 module.exports = {
   sendEmail,
   sendPasswordResetEmail,
-  sendWelcomeEmail,
+  sendInviteEmail,
+  escapeHtml,
 };

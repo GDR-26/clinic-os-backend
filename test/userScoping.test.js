@@ -104,7 +104,7 @@ require.cache[supabasePath] = { id: supabasePath, filename: supabasePath, loaded
 
 // Never send real email from tests
 const emailService = require("../src/services/emailService");
-emailService.sendWelcomeEmail = async () => ({ ok: true });
+emailService.sendInviteEmail = async () => ({ ok: true });
 
 const userService = require("../src/services/userService");
 const userController = require("../src/controllers/userController");
