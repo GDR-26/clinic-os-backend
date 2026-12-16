@@ -1,0 +1,91 @@
+Smile Dental - Clinic Policies, Doctors and Emergency
+Guidance (SAMPLE TEST DATA - names and policies are
+made up; replace with the clinic's real details)
+ABOUT THE CLINIC
+Smile Dental is a family dental clinic offering general dentistry, root canal treatment, crowns and
+bridges, dentures, implants, braces and aligners, teeth whitening, children's dentistry and gum
+treatment. The clinic aims for gentle, clearly explained care. The team includes dentists, specialists,
+dental assistants and front desk staff. Instruments are sterilised after every patient and single-use
+items are used wherever possible.
+The clinic is open Monday to Saturday and closed on Sundays and public holidays. The online
+booking form and the WhatsApp assistant only offer days when the clinic is open.
+OUR DOCTORS
+Dr. Aarav Mehta, Lead Dentist and General Dentistry. Dr. Mehta has about 12 years of experience.
+He looks after checkups, fillings, scaling, extractions and crowns. Patients often mention his calm
+manner with nervous adults and young children. He speaks English, Hindi and Telugu.
+Dr. Priya Nair, Endodontist. Dr. Nair specialises in root canal treatment and in saving badly damaged
+teeth. She has about 9 years of experience and speaks English, Hindi and Malayalam.
+Dr. Kiran Rao, Orthodontist. Dr. Rao plans and manages treatment with braces and clear aligners for
+teenagers and adults. She has about 8 years of experience and speaks English, Telugu and
+Kannada.
+Dr. Sameer Khan, Oral Surgeon and Implant Dentist. Dr. Khan performs wisdom tooth removal,
+surgical extractions and dental implant surgery. He has about 10 years of experience and speaks
+English, Hindi and Urdu.
+Not every doctor is in the clinic every day. If you want to see a particular doctor, say so when you
+book and the booking team will check. The AI assistant does not decide which doctor you must see
+for a medical problem; that is decided by the dentist or the front desk after hearing about your
+concern.
+BOOKING AN APPOINTMENT
+You can book through the WhatsApp assistant or the online booking form. You will receive a
+confirmation message that includes a Booking ID. Please keep it, because the Booking ID together
+with your phone number is needed to find, reschedule or cancel your appointment. Reminders are
+sent by WhatsApp before your appointment.
+New patients are asked to arrive about 10 minutes early to fill in a short health form. Please bring any
+earlier dental reports and X-rays. Returning patients can arrive five minutes before their time.
+RESCHEDULING AND CANCELLING
+You can reschedule or cancel on WhatsApp or the booking form using your Booking ID and phone
+number. Please give at least 24 hours notice so another patient can use the time. If something
+unexpected happens and you must cancel later than that, still tell us as early as you can. After you
+reschedule or cancel you will receive a confirmation message.
+LATE ARRIVAL AND MISSED APPOINTMENTS
+
+If you arrive more than 15 minutes late, the dentist may have to shorten the treatment or ask you to
+rebook, because other patients are scheduled after you. If you miss an appointment without informing
+us, the team may send you a message to help you rebook. Repeated missed appointments can make
+it harder to offer you popular times.
+CHILDREN AND CONSENT
+A parent or guardian must accompany children and give consent for their treatment. Before any
+procedure the dentist explains the treatment, its steps and any alternatives, and treatment starts only
+after the patient (or the parent or guardian) agrees.
+PAYMENT, PRICES AND INSURANCE
+Payment is made at the clinic after treatment. The front desk can tell you which payment methods are
+accepted and whether instalment options are available for larger treatments. For the cost of a
+treatment, ask the front desk or use the clinic's price list; the AI assistant quotes prices only from the
+official price list and never guesses. Some insurance companies cover part of dental treatment.
+Please ask the front desk, and bring your insurance details to the appointment.
+PRIVACY
+Your personal and medical information is used only for your care and for contacting you about
+appointments and reminders. It is kept confidential and is not sold or shared for marketing. You can
+ask the clinic what information it holds about you.
+THE WHATSAPP AI ASSISTANT
+The assistant can answer general questions about the clinic and treatments, help you book,
+reschedule or cancel, and send reminders. It cannot give a diagnosis, recommend medicines or
+doses, or promise results. If you need a person, or your question is about your personal medical
+situation, it will pass your message to the clinic team.
+DENTAL EMERGENCIES: WHEN TO CONTACT US URGENTLY
+Please contact the clinic as soon as possible if you have severe toothache that does not settle or
+wakes you at night, swelling of the face, jaw or gum, bleeding from the mouth that does not stop after
+15 to 20 minutes of firm pressure, a tooth knocked out or broken after a fall or accident, a fever
+together with a toothache or swollen gums, or a broken filling, crown or brace that is cutting your
+mouth.
+Go to the nearest hospital emergency department, or call your local emergency number, immediately
+if you have difficulty breathing or swallowing, swelling that is spreading towards the eye or neck, or a
+serious injury to the head or face. Do not wait for a clinic appointment in these situations.
+KNOCKED-OUT TOOTH
+Time matters. Pick the tooth up by the crown (the white part), never by the root. If it is dirty, rinse it
+gently with milk or clean water for a few seconds without scrubbing and do not wipe it. If you can,
+place it back into the socket and hold it there; if not, keep it in a small container of milk. Do not store it
+in plain water for long. Get to the clinic as quickly as you can, ideally within 30 minutes, because the
+chance of saving the tooth falls quickly after that. This is for permanent teeth. A baby tooth that is
+knocked out should not be pushed back in.
+BROKEN TOOTH, TOOTHACHE AND LOST FILLINGS
+
+For a broken tooth, rinse the mouth with lukewarm water, keep any broken piece, place a cold pack
+on the cheek to reduce swelling, and call the clinic. For a toothache until you can be seen, rinse with
+warm water, gently clean between the teeth to remove trapped food, and use a cold pack on the
+cheek. The AI assistant cannot recommend medicines or doses; please ask the dentist or a
+pharmacist. For a lost filling or crown, keep the crown safe, avoid chewing on that side and book as
+soon as possible; do not use strong glue.
+OUT OF HOURS
+When the clinic is closed, the AI assistant can note your details and your problem so the team can
+contact you when the clinic opens. It cannot diagnose. In a real emergency, go to a hospital.
