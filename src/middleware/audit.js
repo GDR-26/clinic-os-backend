@@ -35,6 +35,7 @@ const AUDIT_ACTIONS = {
   LOGOUT: "auth.logout",
   PASSWORD_RESET_REQUESTED: "auth.password_reset_requested",
   PASSWORD_RESET_COMPLETED: "auth.password_reset_completed",
+  PASSWORD_CHANGED: "auth.password_changed",
   ACCOUNT_LOCKED: "auth.account_locked",
   SUSPICIOUS_ACCESS: "auth.suspicious_access",
 

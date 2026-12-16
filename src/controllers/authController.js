@@ -184,6 +184,29 @@ const getMe = async (req, res) => {
   }
 };
 
+/**
+ * changePassword - POST /api/auth/change-password (signed in)
+ * Body: { currentPassword, newPassword }. On success every session is signed out.
+ */
+const changePassword = async (req, res) => {
+  try {
+    const { currentPassword, newPassword } = req.body || {};
+
+    const requiredCheck = validateRequired(req.body || {}, ["currentPassword", "newPassword"]);
+    if (!requiredCheck.valid) return sendError(res, requiredCheck.message);
+
+    const passwordCheck = validatePassword(newPassword);
+    if (!passwordCheck.valid) return sendError(res, passwordCheck.message);
+
+    await authService.changePassword(req.user.id, currentPassword, newPassword, getClientIp(req));
+
+    sendSuccess(res, "Password changed. Please sign in again with your new password.");
+  } catch (error) {
+    sendError(res, error.message, 400);
+  }
+};
+
+
 module.exports = {
   login,
   refresh,
@@ -191,4 +214,5 @@ module.exports = {
   forgotPassword,
   resetPassword,
   getMe,
+  changePassword,  
 };

@@ -119,6 +119,20 @@ const knowledgeUploadRateLimiter = rateLimit({
   legacyHeaders: false,
 });
 
+// Change password (signed in). Counted per USER: 5 tries per 15 minutes, so nobody can
+// guess the current password on an unattended, signed-in computer.
+const changePasswordRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  keyGenerator: knowledgeKey,
+  message: {
+    success: false,
+    message: "Too many attempts. Please wait 15 minutes and try again.",
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
 // Internal retrieval (n8n). Counted per IP, generous: a busy clinic sends many patient messages.
 const retrieveMax = Number.parseInt(process.env.KNOWLEDGE_RETRIEVE_RATE_LIMIT_PER_MIN, 10);
 const knowledgeRetrieveRateLimiter = rateLimit({
@@ -140,4 +154,5 @@ module.exports = {
   knowledgeRateLimiter,
   knowledgeUploadRateLimiter,
   knowledgeRetrieveRateLimiter,
+  changePasswordRateLimiter,
 };

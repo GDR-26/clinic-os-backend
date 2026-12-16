@@ -399,10 +399,57 @@ const resetPassword = async (email, resetToken, newPassword, ipAddress) => {
   });
 };
 
+/**
+ * changePassword - A signed-in user changes their own password.
+ * They must type their current password. Afterwards every refresh token is removed,
+ * so all devices (this one included) have to sign in again with the new password.
+ * Wrong answers are limited by changePasswordRateLimiter (5 per 15 min per user).
+ */
+const changePassword = async (userId, currentPassword, newPassword, ipAddress) => {
+  const { data: user, error } = await supabase
+    .from("users")
+    .select("id, clinic_id, password_hash, status")
+    .eq("id", userId)
+    .single();
+
+  if (error || !user || user.status === "disabled") {
+    throw new Error("Your account can't change its password right now. Please sign in again.");
+  }
+
+  const isCurrentValid = await bcrypt.compare(String(currentPassword || ""), user.password_hash || "");
+  if (!isCurrentValid) {
+    throw new Error("Your current password is not correct.");
+  }
+  if (currentPassword === newPassword) {
+    throw new Error("Choose a new password that is different from your current one.");
+  }
+
+  const newPasswordHash = await bcrypt.hash(newPassword, 12);
+  await supabase.from("users").update({
+    password_hash: newPasswordHash,
+    reset_token_hash: null,
+    reset_token_expires: null,
+    failed_attempts: 0,
+    locked_until: null,
+  }).eq("id", user.id);
+
+  // Sign out everywhere: old sessions must not keep working after a password change
+  await supabase.from("refresh_tokens").delete().eq("user_id", user.id);
+
+  await createAuditLog({
+    action: AUDIT_ACTIONS.PASSWORD_CHANGED,
+    userId: user.id,
+    clinicId: user.clinic_id || null,
+    ipAddress,
+  });
+};
+
+
 module.exports = {
   loginUser,
   refreshAccessToken,
   logoutUser,
   requestPasswordReset,
   resetPassword,
+  changePassword,
 };
