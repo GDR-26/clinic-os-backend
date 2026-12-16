@@ -10,32 +10,63 @@
  * ============================================================
  */
 
+const crypto = require("node:crypto");
 const bcrypt = require("bcryptjs");
 const { v4: uuidv4 } = require("uuid");
 const supabase = require("../config/supabase");
 const emailService = require("./emailService");
 const { createAuditLog, AUDIT_ACTIONS } = require("../middleware/audit");
 
+// ─────────────────────────────────────────
+// INVITE LINKS ("Set your password")
+// A new staff member never gets a password from us. They get a one-time
+// link and choose their own password on the app's /reset-password/ page.
+// The link reuses the existing reset_token_hash / reset_token_expires
+// columns, so the normal POST /api/auth/reset-password completes it.
+// Only a bcrypt HASH of the token is stored: a database leak cannot be
+// turned into working links.
+// ─────────────────────────────────────────
+const INVITE_LINK_HOURS = 72;
+
 /**
- * generateTempPassword - Creates a memorable temporary password
- * Pattern: firstname + 2-digit random number + last 2 chars of clinic ID
+ * newInviteToken - a 256-bit random token (URL-safe) and its bcrypt hash
  */
-const generateTempPassword = (fullName, clinicId) => {
-  const namePart =
-    (fullName || "user")
-      .trim()
-      .split(" ")[0]
-      .toLowerCase()
-      .replace(/[^a-z0-9]/g, "") || "user";
+const newInviteToken = async () => {
+  const token = crypto.randomBytes(32).toString("base64url");
+  const hash = await bcrypt.hash(token, 10);
+  const expires = new Date(Date.now() + INVITE_LINK_HOURS * 60 * 60 * 1000).toISOString();
+  return { token, hash, expires };
+};
 
-  const randomTwo = Math.floor(Math.random() * 90 + 10);
-  const clinicSuffix = (clinicId || "").replace(/-/g, "").slice(-2) || "00";
+/**
+ * inviteUrl - the link that goes in the email. Fails closed if FRONTEND_URL
+ * is missing (otherwise the email would contain "undefined/reset-password").
+ */
+const inviteUrl = (email, token) => {
+  const base = (process.env.FRONTEND_URL || "").trim().replace(/\/+$/, "");
+  if (!base) throw new Error("FRONTEND_URL is not set.");
+  return `${base}/reset-password?token=${encodeURIComponent(token)}&email=${encodeURIComponent(email)}&invite=1`;
+};
 
-  let password = `${namePart}${randomTwo}${clinicSuffix}`;
-  while (password.length < 8) {
-    password += Math.floor(Math.random() * 10);
+/**
+ * sendInvite - emails the link. Returns true/false instead of throwing,
+ * so the caller can tell the admin honestly whether the email went out.
+ */
+const sendInvite = async ({ email, fullName, role, token }) => {
+  try {
+    await emailService.sendInviteEmail({
+      to: email,
+      name: fullName,
+      role,
+      setPasswordUrl: inviteUrl(email, token),
+      expiresInHours: INVITE_LINK_HOURS,
+    });
+    return true;
+  } catch (error) {
+    // Never log the token or the link
+    console.error("Invite email failed:", error.message);
+    return false;
   }
-  return password;
 };
 
 /**
@@ -44,7 +75,7 @@ const generateTempPassword = (fullName, clinicId) => {
 const getClinicUsers = async (clinicId) => {
   const query = supabase
     .from("users")
-    .select("id, email, full_name, role, status, last_login, created_at")
+    .select("id, email, full_name, role, phone, status, last_login, created_at")
     .order("created_at", { ascending: false });
 
   // super_admin with no clinicId sees all
@@ -73,21 +104,24 @@ const createUser = async ({ email, fullName, role, phone, clinicId, createdByUse
     throw new Error("A user with this email already exists.");
   }
 
-  // Generate temporary password
-  const tempPassword = generateTempPassword(fullName, clinicId);
-  const passwordHash = await bcrypt.hash(tempPassword, 12);
+  // No usable password: a random secret nobody knows, so the account
+  // cannot be signed into until the person sets their own password.
+  const lockedPasswordHash = await bcrypt.hash(crypto.randomBytes(32).toString("hex"), 12);
+  const invite = await newInviteToken();
 
   // Create user
   const newUser = {
     id: uuidv4(),
     email: email.toLowerCase().trim(),
-    password_hash: passwordHash,
+    password_hash: lockedPasswordHash,
     full_name: fullName,
     role,
     phone: phone || null,
     clinic_id: clinicId,
     status: "active",
     failed_attempts: 0,
+    reset_token_hash: invite.hash,
+    reset_token_expires: invite.expires,
     created_at: new Date().toISOString(),
   };
 
@@ -99,19 +133,14 @@ const createUser = async ({ email, fullName, role, phone, clinicId, createdByUse
 
   if (error) throw new Error("Failed to create user.");
 
-  // Send welcome email with temp password
-  try {
-    await emailService.sendWelcomeEmail({
-      to: email,
-      name: fullName,
-      role,
-      loginUrl: process.env.FRONTEND_URL, 
-      tempPassword,
-    });
-  } catch (emailError) {
-    console.error("Welcome email failed:", emailError.message);
-    // Don't fail user creation if email fails
-  }
+  // Email the "Set your password" link. If it fails, the account still
+  // exists and the admin can press "Resend invite".
+  const inviteEmailSent = await sendInvite({
+    email: user.email,
+    fullName,
+    role,
+    token: invite.token,
+  });
 
   // Audit log
   await createAuditLog({
@@ -120,10 +149,10 @@ const createUser = async ({ email, fullName, role, phone, clinicId, createdByUse
     clinicId,
     entityType: "user",
     entityId: user.id,
-    details: { email, role, fullName },
+    details: { email, role, fullName, inviteEmailSent },
   });
 
-  return user;
+  return { user, inviteEmailSent };
 };
 
 // ─────────────────────────────────────────
@@ -307,7 +336,14 @@ const disableUser = async ({ userId, disabledByUserId, actor, clinicId }) => {
   const { data: user, error } = await scopeToActor(
     supabase
       .from("users")
-      .update({ status: "disabled", updated_at: new Date().toISOString() })
+      // Also cancel any unused invite / reset link, so a person who has
+      // left cannot set a password with an old email.
+      .update({
+        status: "disabled",
+        reset_token_hash: null,
+        reset_token_expires: null,
+        updated_at: new Date().toISOString(),
+      })
       .eq("id", userId),
     who
   )
@@ -370,12 +406,73 @@ const enableUser = async ({ userId, enabledByUserId, actor, clinicId }) => {
   return user;
 };
 
+/**
+ * resendInvite - Emails a NEW "Set your password" link to a staff member.
+ * Same access rules as edit/disable: own clinic only, super_admin accounts
+ * only by a super_admin. The link always goes to the staff member's own
+ * email address, never to the admin. Any older link stops working.
+ */
+const resendInvite = async ({ userId, actor, ipAddress }) => {
+  const who = normalizeActor(actor);
+  const target = await loadManageableUser(userId, who);
+
+  if (target.id === who.id) {
+    throw new UserAccessError("Use 'Forgot password' on the sign-in page for your own account.", 400);
+  }
+  if (target.status !== "active") {
+    throw new UserAccessError("This account is disabled. Enable it first, then resend the invite.", 409);
+  }
+
+  const invite = await newInviteToken();
+
+  const { data: saved, error } = await scopeToActor(
+    supabase
+      .from("users")
+      .update({
+        reset_token_hash: invite.hash,
+        reset_token_expires: invite.expires,
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", target.id),
+    who
+  )
+    .select("id")
+    .maybeSingle();
+
+  if (error) throw new Error("Failed to create invite link.");
+  if (!saved) throw new UserAccessError("User not found.", 404);
+
+  const sent = await sendInvite({
+    email: target.email,
+    fullName: target.full_name,
+    role: target.role,
+    token: invite.token,
+  });
+
+  await createAuditLog({
+    action: AUDIT_ACTIONS.USER_INVITE_SENT,
+    userId: who.id,
+    clinicId: target.clinic_id || null,
+    entityType: "user",
+    entityId: target.id,
+    details: { email: target.email, emailSent: sent },
+    ipAddress,
+  });
+
+  if (!sent) {
+    throw new UserAccessError("The invite email could not be sent. Please try again in a few minutes.", 502);
+  }
+
+  return { id: target.id, email: target.email, full_name: target.full_name };
+};
+
 module.exports = {
   getClinicUsers,
   createUser,
   updateUser,
   disableUser,
   enableUser,
-  generateTempPassword,
+  resendInvite,
+  INVITE_LINK_HOURS,
   UserAccessError,
 };

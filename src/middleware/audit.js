@@ -50,6 +50,7 @@ const AUDIT_ACTIONS = {
   USER_UPDATED: "user.updated",
   USER_DISABLED: "user.disabled",
   USER_ENABLED: "user.enabled",
+  USER_INVITE_SENT: "user.invite_sent",
   ROLE_CHANGED: "user.role_changed",
 
   // API keys

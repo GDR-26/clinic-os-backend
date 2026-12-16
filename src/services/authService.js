@@ -360,6 +360,11 @@ const resetPassword = async (email, resetToken, newPassword, ipAddress) => {
     throw new Error("Invalid or expired reset link. Please request a new one.");
   }
 
+  // A disabled account can't set a password, even with a valid link
+  if (user.status === "disabled") {
+    throw new Error("Invalid or expired reset link. Please request a new one.");
+  }
+
   // Check token hasn't expired
   if (new Date(user.reset_token_expires) < new Date()) {
     throw new Error("Reset link has expired. Please request a new one.");

@@ -56,7 +56,7 @@ const createUser = async (req, res) => {
       return sendError(res, "Cannot create super_admin accounts through this endpoint.", 403);
     }
 
-    const user = await userService.createUser({
+    const { user, inviteEmailSent } = await userService.createUser({
       email,
       fullName,
       role,
@@ -66,7 +66,11 @@ const createUser = async (req, res) => {
       ipAddress: getClientIp(req),
     });
 
-    sendSuccess(res, "User created successfully. Login credentials sent to their email.", { user }, 201);
+    // Say honestly whether the invite email went out
+    const message = inviteEmailSent
+      ? `Invite sent to ${user.email}. They can set their password from the link for the next ${userService.INVITE_LINK_HOURS} hours.`
+      : "Account created, but the invite email could not be sent. Use 'Resend invite' to try again.";
+    sendSuccess(res, message, { user, invite_email_sent: inviteEmailSent }, 201);
   } catch (error) {
     if (error.message.includes("already exists")) {
       return sendError(res, error.message, 409);
@@ -152,4 +156,28 @@ const enableUser = async (req, res) => {
   }
 };
 
-module.exports = { getUsers, createUser, updateUser, disableUser, enableUser };
+/**
+ * resendInvite - POST /api/users/:id/resend-invite
+ * Emails a new "Set your password" link to the staff member's own address.
+ */
+const resendInvite = async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    const idCheck = validateUUID(id);
+    if (!idCheck.valid) return sendError(res, idCheck.message);
+
+    const user = await userService.resendInvite({
+      userId: id,
+      actor: req.user,
+      ipAddress: getClientIp(req),
+    });
+
+    sendSuccess(res, `A new invite link was sent to ${user.email}.`, { user });
+  } catch (error) {
+    if (sendAccessError(res, error)) return;
+    sendServerError(res, error);
+  }
+};
+
+module.exports = { getUsers, createUser, updateUser, disableUser, enableUser, resendInvite };
