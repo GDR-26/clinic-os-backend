@@ -17,6 +17,8 @@
  *  - estimateTokens(text) rough size of a text in "tokens"
  *  - chunkText(text)      cut text into chunks: [{ chunk_index, content,
  *                         token_count, metadata: { char_start, char_end, ... } }]
+ *  - chunkTextBySections(text)  same, but every heading starts a new chunk, so one
+ *                         chunk is about ONE topic (this is what the worker uses)
  *
  * HOW IT WORKS:
  *  1. The text is cleaned first. All offsets (char_start / char_end) refer to
@@ -414,11 +416,176 @@ const chunkText = (text, options) => {
   });
 };
 
+// ─────────────────────────────────────────
+// SECTION-AWARE CHUNKING
+// ─────────────────────────────────────────
+
+const MAX_HEADING_CHARS = 80; // a heading is a short line
+const MAX_TITLE_CASE_CHARS = 60; // and a Title Case heading is shorter still
+const MAX_TITLE_CASE_WORDS = 10;
+const MIN_HEADINGS_FOR_SECTIONS = 3; // fewer headings than this: use plain chunkText
+const MAX_LABEL_CHARS = 200; // heading text used as search context is capped
+
+/**
+ * isHeadingText - Does this single line LOOK like a heading?
+ * Conservative on purpose: a wrong "yes" only splits a section early, but a
+ * wrong "no" just keeps today's behaviour. A heading is a short line that is
+ * not a sentence (no final . ! ? ; ,), not a list item, not a "key: value"
+ * line, and is either ALL CAPS, Title Case, a markdown "# heading", or written
+ * in a script without capital letters (then the caller also demands blank
+ * lines around it).
+ * @param {string} line
+ * @returns {{ heading: boolean, uncased: boolean }}
+ */
+const classifyHeadingLine = (line) => {
+  const t = line.trim();
+  const no = { heading: false, uncased: false };
+  if (t.length < 3 || t.length > MAX_HEADING_CHARS) return no;
+  if (/^#{1,6}\s+\S/.test(t)) return { heading: true, uncased: false };
+  if (!/\p{L}/u.test(t)) return no;
+  if (/[.!?;,।。]$/u.test(t)) return no; // ends like a sentence
+  if (/^(?:[-*•–]\s|\d+[.)]\s)/u.test(t)) return no; // list item
+  const hasUpper = /\p{Lu}/u.test(t);
+  const hasLower = /\p{Ll}/u.test(t);
+  if (hasUpper && !hasLower) return { heading: true, uncased: false }; // ALL CAPS ("EMERGENCIES: WHEN TO CALL")
+  if (/:\s*\S/.test(t)) return no; // "Language: English" is a key/value line, not a heading
+  if (hasUpper && hasLower) {
+    const words = t.split(/\s+/).length;
+    const startsUpper = /^\p{Lu}/u.test(t);
+    return { heading: startsUpper && t.length <= MAX_TITLE_CASE_CHARS && words <= MAX_TITLE_CASE_WORDS, uncased: false };
+  }
+  if (hasLower) return no; // lower case only ("a short lowercase line") is not a heading
+  return { heading: t.length <= MAX_TITLE_CASE_CHARS, uncased: true }; // scripts without capitals
+};
+
+/**
+ * findSections - Finds the headings of CLEANED text and returns the sections.
+ * A heading line must come after a blank line (or at the very start) and must
+ * be followed by body text (directly, or after one blank line).
+ * @param {string} cleaned - output of cleanText
+ * @returns {{ s: number, e: number, heading: string|null }[]} sections in order, covering all text
+ *   (text before the first heading is a section with heading null); [] if too few headings
+ */
+const findSections = (cleaned) => {
+  const lines = [];
+  let pos = 0;
+  for (const raw of cleaned.split("\n")) {
+    lines.push({ s: pos, e: pos + raw.length, text: raw });
+    pos += raw.length + 1;
+  }
+  const blank = (i) => i < 0 || i >= lines.length || lines[i].text.trim() === "";
+  const starts = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (blank(i) || !blank(i - 1) && i !== 0) continue; // needs a blank line before it (or start of text)
+    const cls = classifyHeadingLine(lines[i].text);
+    if (!cls.heading) continue;
+    const nextIsBody = !blank(i + 1) || (blank(i + 1) && !blank(i + 2) && i + 2 < lines.length);
+    if (!nextIsBody) continue;
+    if (cls.uncased && !(blank(i + 1) && blank(i - 1))) continue; // uncased scripts: blank lines on both sides
+    starts.push({ s: lines[i].s, heading: lines[i].text.trim().replace(/^#{1,6}\s+/, "").slice(0, MAX_LABEL_CHARS) });
+  }
+  if (starts.length < MIN_HEADINGS_FOR_SECTIONS) return [];
+
+  const sections = [];
+  const trimRange = (s, e) => {
+    while (s < e && /\s/.test(cleaned[s])) s++;
+    while (e > s && /\s/.test(cleaned[e - 1])) e--;
+    return [s, e];
+  };
+  const add = (s, e, heading) => {
+    const [ts, te] = trimRange(s, e);
+    if (te > ts) sections.push({ s: ts, e: te, heading });
+  };
+  add(0, starts[0].s, null);
+  starts.forEach((h, k) => add(h.s, k + 1 < starts.length ? starts[k + 1].s : cleaned.length, h.heading));
+  return sections;
+};
+
+/**
+ * chunkTextBySections - Like chunkText, but never mixes two sections in one chunk.
+ *
+ * WHY: chunkText packs neighbouring paragraphs into ~500-token chunks, so one
+ * chunk can hold 3 to 5 unrelated topics (implants + dentures + braces). Such a
+ * chunk matches a question about one topic only weakly, and the search can
+ * miss it. Here each heading starts a new chunk.
+ *
+ * RULES:
+ *  - Text with fewer than 3 detectable headings is chunked by plain chunkText
+ *    (nothing changes for FAQs, price lists or unstructured text).
+ *  - Each section is chunked on its own (with chunkText's size and overlap
+ *    rules). A section is never joined to a different big section.
+ *  - A tiny section (under minTokens) is joined to the NEXT section so a
+ *    heading never stands alone; a tiny last section joins the one before.
+ *  - Output has the same shape as chunkText: content is still exactly
+ *    cleanText(text).slice(char_start, char_end), and chunk_index is contiguous.
+ *  - Extra field `embed_text`: the section heading followed by the content. It is
+ *    meant ONLY as the input for the embedding (so a continuation chunk still
+ *    "knows" its topic). It is not stored and is not shown to patients.
+ *
+ * @param {string} text - Raw or cleaned text
+ * @param {Object} [options] - same options as chunkText
+ * @returns {{ chunk_index: number, content: string, token_count: number, embed_text: string,
+ *             metadata: { char_start: number, char_end: number, overlap_chars: number, estimator: string } }[] | ReturnType<chunkText>}
+ */
+const chunkTextBySections = (text, options) => {
+  const limits = resolveOptions(options);
+  const cleaned = cleanText(text);
+  const sections = cleaned.length > 0 ? findSections(cleaned) : [];
+  if (sections.length === 0) return chunkText(text, options);
+
+  // Join tiny sections to a neighbour so a heading is never alone
+  const groups = [];
+  let pending = null;
+  for (const sec of sections) {
+    if (pending) {
+      pending = {
+        s: pending.s,
+        e: sec.e,
+        heading: pending.heading && sec.heading ? `${pending.heading} / ${sec.heading}`.slice(0, MAX_LABEL_CHARS) : pending.heading || sec.heading,
+      };
+    } else {
+      pending = { ...sec };
+    }
+    if (estimateTokens(cleaned.slice(pending.s, pending.e)) >= limits.minTokens) {
+      groups.push(pending);
+      pending = null;
+    }
+  }
+  if (pending) {
+    const prev = groups[groups.length - 1];
+    if (prev) {
+      prev.e = pending.e;
+      prev.heading = prev.heading && pending.heading ? `${prev.heading} / ${pending.heading}`.slice(0, MAX_LABEL_CHARS) : prev.heading || pending.heading;
+    } else {
+      groups.push(pending);
+    }
+  }
+
+  const out = [];
+  for (const g of groups) {
+    const sub = cleaned.slice(g.s, g.e);
+    if (cleanText(sub) !== sub) return chunkText(text, options); // cannot keep exact offsets: plain behaviour
+    for (const c of chunkText(sub, options)) {
+      const first = g.heading ? g.heading.split(" / ")[0] : "";
+      const needsLabel = g.heading && !c.content.startsWith(first);
+      out.push({
+        chunk_index: out.length,
+        content: c.content,
+        token_count: c.token_count,
+        embed_text: needsLabel ? `${g.heading}\n${c.content}` : c.content,
+        metadata: { ...c.metadata, char_start: c.metadata.char_start + g.s, char_end: c.metadata.char_end + g.s },
+      });
+    }
+  }
+  return out;
+};
+
 module.exports = {
   cleanText,
   estimateTokens,
   chunkText,
+  chunkTextBySections,
   DEFAULT_CHUNK_OPTIONS,
   // exposed for tests only
-  _internals: { makeMeasure, splitIntoUnits },
+  _internals: { makeMeasure, splitIntoUnits, classifyHeadingLine, findSections },
 };
