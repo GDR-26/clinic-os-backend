@@ -41,6 +41,13 @@ const MESSAGES = {
   not_set_up: "Online booking isn't available right now. Please contact us directly.",
 };
 
+// A closed date's reason as customers see it: one short line, or null. (Saved reasons are already
+// checked: max 100 characters, no < > {{ }}; this only guards against odd old rows.)
+const noteOf = (row) => {
+  const text = row && typeof row.reason === "string" ? row.reason.replace(/\s+/g, " ").trim().slice(0, 100) : "";
+  return text && !/[<>]|\{\{|\}\}/.test(text) ? text : null;
+};
+
 const isRealDate = (ymd) => {
   if (typeof ymd !== "string" || !DATE_RE.test(ymd)) return false;
   const d = new Date(`${ymd}T00:00:00Z`);
@@ -106,7 +113,8 @@ const daySlots = ({ date, settings, closedDates = [], now = new Date(), notice }
   if (!isRealDate(date)) return { ...result, reason: "past" };
   if (date < today) return { ...result, reason: "past" };
   if (date > addDays(today, r.ahead)) return { ...result, reason: "too_far" };
-  if (closedDates.some((d) => d && d.closed_on === date)) return { ...result, reason: "holiday" };
+  const holiday = closedDates.find((d) => d && d.closed_on === date);
+  if (holiday) return { ...result, reason: "holiday", note: noteOf(holiday) };
   const ranges = (Array.isArray(r.weekly[dayKey(date)]) ? r.weekly[dayKey(date)] : [])
     .map(([a, b]) => [minutesOf(a), minutesOf(b)])
     .filter(([a, b]) => a !== null && b !== null && a < b);
@@ -131,9 +139,13 @@ const daySlots = ({ date, settings, closedDates = [], now = new Date(), notice }
   };
 };
 
-/** Text for a reason code (null when the day is fine). */
-const reasonMessage = (reason, settings) => {
+/**
+ * Text for a reason code (null when the day is fine). A closed date's reason is shown to customers
+ * (Dhruv's choice, 2026-12-18): Settings labels it "customers see this".
+ */
+const reasonMessage = (reason, settings, note = null) => {
   if (!reason) return null;
+  if (reason === "holiday" && note) return `We're closed on that date (${note}). Please pick another date.`;
   if (reason === "too_far") return MESSAGES.too_far(effectiveRules(settings).ahead);
   if (reason === "too_soon") return MESSAGES.none_left;
   return MESSAGES[reason] || MESSAGES.not_offered;
@@ -152,7 +164,7 @@ const checkBookingTime = ({ value, settings, closedDates = [], now = new Date(),
   // The business's own calendar date for this instant (the browser's offset doesn't matter).
   const date = todayIn(r.timezone, new Date(ms));
   const day = daySlots({ date, settings, closedDates, now, notice });
-  if (day.reason && day.reason !== "too_soon") return { ok: false, error: reasonMessage(day.reason, settings) };
+  if (day.reason && day.reason !== "too_soon") return { ok: false, error: reasonMessage(day.reason, settings, day.note) };
   if (day.slots.some((s) => s.ms === ms)) return { ok: true, value: value.trim() };
   if (ms < now.getTime() + (Number.isInteger(notice) ? notice : r.notice) * 60000) {
     return { ok: false, error: ms < now.getTime() ? MESSAGES.past : MESSAGES.too_soon };
@@ -182,6 +194,7 @@ const publicBookingInfo = ({ settings, closedDates = [], services = [], now = ne
   const r = effectiveRules(settings);
   const today = todayIn(r.timezone, now);
   const last = addDays(today, r.ahead);
+  const inWindow = closedDates.filter((d) => d && isRealDate(d.closed_on) && d.closed_on >= today && d.closed_on <= last);
   const openDays = {};
   for (const d of DAYS) openDays[d] = Array.isArray(r.weekly[d]) && r.weekly[d].length > 0;
   return {
@@ -190,7 +203,12 @@ const publicBookingInfo = ({ settings, closedDates = [], services = [], now = ne
     last_bookable_date: last,
     hours_text: formatHours(r.weekly),
     open_days: openDays,
-    closed_dates: [...new Set(closedDates.map((d) => d && d.closed_on).filter((d) => isRealDate(d) && d >= today && d <= last))].sort(),
+    closed_dates: [...new Set(inWindow.map((d) => d.closed_on))].sort(),
+    // Same dates with the reason customers see (null = no reason given). Added 2026-12-18.
+    closed_notes: inWindow
+      .filter((d, i) => inWindow.findIndex((x) => x.closed_on === d.closed_on) === i)
+      .map((d) => ({ date: d.closed_on, reason: noteOf(d) }))
+      .sort((a, b) => (a.date < b.date ? -1 : 1)),
     max_days_ahead: r.ahead,
     min_notice_minutes: r.notice,
     slot_minutes: r.step,
