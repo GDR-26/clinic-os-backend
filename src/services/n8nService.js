@@ -108,9 +108,12 @@ const callN8n = async (path, method = "POST", body = null, queryParams = {}, cli
 
 /**
  * getAvailableSlots - Gets available appointment slots for a date
+ * grid (Settings Batch C, optional): { hours: "09:00-13:00,14:00-19:00", step: 30, tz_offset: "+05:30" }
+ * = the business's opening hours for that date, so n8n's Generate Slots builds the same grid.
  */
-const getAvailableSlots = async (date, clinicId) => {
-  return callN8n("get-slots", "GET", null, { date }, clinicId);
+const getAvailableSlots = async (date, clinicId, grid = {}) => {
+  const { hours, step, tz_offset } = grid || {};
+  return callN8n("get-slots", "GET", null, { date, hours, step, tz_offset }, clinicId);
 };
 
 /**

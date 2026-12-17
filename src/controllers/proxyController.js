@@ -8,6 +8,9 @@ const { validateRequired, validateDate, validatePhone } = require("../utils/vali
 const { sendSuccess, sendError, sendServerError } = require("../utils/response");
 const { bookingRateLimiter } = require("../config/rateLimit");
 const { createAuditLog, AUDIT_ACTIONS, getClientIp } = require("../middleware/audit");
+const supabase = require("../config/supabase");
+const { SETTINGS_COLUMNS, todayIn } = require("../services/businessSettingsService");
+const bookingRules = require("../services/bookingRulesService");
 
 /**
  * clinicForRequest - The ONLY place a controller gets a clinic ID from.
@@ -21,7 +24,42 @@ const clinicForRequest = (req) =>
   (req.user ? req.staffClinicId : req.publicClinicId) || null;
 
 /**
+ * loadBookingRules - Settings Batch C. The business's settings row and its closed dates from
+ * today on, for the clinic the middleware decided (never the browser's). No settings row =
+ * null, and callers refuse to offer or accept any time (fail closed).
+ */
+const loadBookingRules = async (clinicId) => {
+  const { data: settings, error } = await supabase
+    .from("business_settings").select(SETTINGS_COLUMNS).eq("clinic_id", clinicId).maybeSingle();
+  if (error) throw error;
+  if (!settings) return null;
+  const tz = bookingRules.effectiveRules(settings).timezone;
+  const { data: closed, error: closedError } = await supabase
+    .from("business_closed_dates").select("closed_on").eq("clinic_id", clinicId).gte("closed_on", todayIn(tz));
+  if (closedError) throw closedError;
+  return { settings, closedDates: closed || [] };
+};
+
+// Staff (logged in) may book right up to "now": the minimum notice is for online customers.
+const noticeFor = (req) => (req.user ? 0 : undefined);
+
+/**
+ * refuseBadTime - the booking/reschedule time must be one the slot list could offer.
+ * Returns false when the time is fine; otherwise sends the error and returns true.
+ */
+const refuseBadTime = async (req, res, value) => {
+  const rules = await loadBookingRules(clinicForRequest(req));
+  if (!rules) { sendError(res, bookingRules.MESSAGES.not_set_up, 503); return true; }
+  const check = bookingRules.checkBookingTime({ value, ...rules, notice: noticeFor(req) });
+  if (!check.ok) { sendError(res, check.error, 400); return true; }
+  return false;
+};
+
+/**
  * getSlots - GET /api/proxy/slots?date=YYYY-MM-DD
+ * Settings Batch C: a closed day, holiday, past date or a date too far ahead gets no slots and
+ * n8n is not called. Open days: n8n checks Google Calendar for taken times, then only the times
+ * the business's own hours, slot length and minimum notice allow are returned.
  */
 const getSlots = async (req, res) => {
   try {
@@ -29,9 +67,45 @@ const getSlots = async (req, res) => {
 
     const dateCheck = validateDate(date);
     if (!dateCheck.valid) return sendError(res, dateCheck.message);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(date))) return sendError(res, "Use a date like 2026-12-21.");
 
-    const result = await n8nService.getAvailableSlots(date, clinicForRequest(req));
-    sendSuccess(res, "Slots retrieved", result);
+    const clinicId = clinicForRequest(req);
+    const rules = clinicId ? await loadBookingRules(clinicId) : null;
+    if (!rules) return sendError(res, bookingRules.MESSAGES.not_set_up, 503);
+
+    const day = bookingRules.daySlots({ date, ...rules, notice: noticeFor(req) });
+    if (day.reason) {
+      return sendSuccess(res, "Slots retrieved", {
+        date, available: [], total: 0, closed: day.reason !== "too_soon",
+        message: bookingRules.reasonMessage(day.reason, rules.settings),
+      });
+    }
+
+    const result = await n8nService.getAvailableSlots(date, clinicId, {
+      hours: day.ranges.join(","), step: day.step, tz_offset: day.offset,
+    });
+    const available = bookingRules.keepOffered(result && result.available, day);
+    sendSuccess(res, "Slots retrieved", { date, available, total: available.length });
+  } catch (error) {
+    sendServerError(res, error);
+  }
+};
+
+/**
+ * getBookingInfo - GET /api/proxy/booking-info (public)
+ * What the booking form shows before a date is picked: opening hours, open weekdays, closed
+ * dates (no reasons), limits and active service names. Nothing private.
+ */
+const getBookingInfo = async (req, res) => {
+  try {
+    const clinicId = clinicForRequest(req);
+    const rules = clinicId ? await loadBookingRules(clinicId) : null;
+    if (!rules) return sendError(res, bookingRules.MESSAGES.not_set_up, 503);
+    const { data: services, error } = await supabase
+      .from("business_catalog_items").select("name, is_active")
+      .eq("clinic_id", clinicId).eq("item_type", "service").eq("is_active", true);
+    if (error) throw error;
+    sendSuccess(res, "Booking info", bookingRules.publicBookingInfo({ ...rules, services: services || [] }));
   } catch (error) {
     sendServerError(res, error);
   }
@@ -49,6 +123,8 @@ const bookAppointment = async (req, res) => {
 
     const phoneCheck = validatePhone(phone);
     if (!phoneCheck.valid) return sendError(res, phoneCheck.message);
+
+    if (await refuseBadTime(req, res, booking_time)) return undefined;    
 
     const result = await n8nService.bookAppointment({
       name, phone, booking_time, service, mail: mail || "",
@@ -167,6 +243,8 @@ const rescheduleAppointment = async (req, res) => {
 
     const requiredCheck = validateRequired(req.body, ["bookingId", "eventId", "new_booking_time"]);
     if (!requiredCheck.valid) return sendError(res, requiredCheck.message);
+
+    if (await refuseBadTime(req, res, new_booking_time)) return undefined;    
 
     const result = await n8nService.rescheduleAppointment({
       bookingId, eventId, new_booking_time, phone, email: email || "",
@@ -291,6 +369,7 @@ const markAttendance = async (req, res) => {
 
 module.exports = {
   getSlots,
+  getBookingInfo,
   bookAppointment,
   findAppointment,
   rescheduleAppointment,

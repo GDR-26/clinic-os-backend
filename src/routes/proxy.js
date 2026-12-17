@@ -43,6 +43,9 @@ const forStaffClinic = staffClinic();
 // GET /api/proxy/slots?date=YYYY-MM-DD
 router.get("/slots", forPublicClinic, proxyController.getSlots);
 
+// GET /api/proxy/booking-info — opening hours, closed days, service names for the form (Settings Batch C)
+router.get("/booking-info", forPublicClinic, proxyController.getBookingInfo);
+
 // POST /api/proxy/book
 router.post("/book", bookingRateLimiter, forPublicClinic, proxyController.bookAppointment);
 
