@@ -387,6 +387,7 @@ module.exports = {
   DEFAULT_SETTINGS,
   isUuid,
   isValidTimezone,
+  cleanLine,
   validateWeeklyHours,
   buildSettingsUpdates,
   toPublicSettings,
