@@ -43,7 +43,20 @@ const U = {
 // ─────────────────────────────────────────
 // Fake Supabase (users, clinics, audit_logs)
 // ─────────────────────────────────────────
+// Open every day 00:00-23:30, no minimum notice, a year ahead: these tests are about clinic_id,
+// not booking rules (those are in test/bookingRules.test.js).
+const ALL_DAY = [["00:00", "23:30"]];
+const OPEN_SETTINGS = {
+  timezone: "Asia/Kolkata", slot_step_minutes: 30, min_notice_minutes: 0, max_days_ahead: 365,
+  weekly_hours: { mon: ALL_DAY, tue: ALL_DAY, wed: ALL_DAY, thu: ALL_DAY, fri: ALL_DAY, sat: ALL_DAY, sun: ALL_DAY },
+};
+const futureDay = (n) => new Date(Date.now() + n * 86400000 + 5.5 * 3600000).toISOString().slice(0, 10);
+const D1 = futureDay(3);
+const D2 = futureDay(4);
+const D3 = futureDay(5);
+
 const db = {
+  settings: OPEN_SETTINGS,
   clinics: { [SMILE]: "active", [OTHER]: "active" },
   audit: [],
   from(table) {
@@ -58,10 +71,14 @@ const db = {
           ? { data: { ...u, email: `${u.role}@example.test`, status: "active", full_name: u.role }, error: null }
           : { data: null, error: { code: "PGRST116" } };
       },
+      gte() { return chain; },
       async maybeSingle() {
+        // Settings Batch C: every route that offers or accepts a time reads the business's settings.
+        if (table === "business_settings") return { data: db.settings, error: null };
         const status = db.clinics[q.filters.id];
         return { data: status ? { id: q.filters.id, status } : null, error: null };
       },
+      then(resolve) { resolve({ data: [], error: null }); },      
       async insert(row) {
         if (table === "audit_logs") db.audit.push(row);
         return { data: null, error: null };
@@ -132,6 +149,7 @@ test.beforeEach(() => {
   n8nCalls = [];
   db.audit = [];
   db.clinics = { [SMILE]: "active", [OTHER]: "active" };
+  db.settings = OPEN_SETTINGS;
   process.env.N8N_CLINIC_ID = SMILE;
   n8nReply = (call) => (call.path === "form-find" ? BOOKING : { ok: true, bookingId: "DENT-NEW-1" });
 });
@@ -205,22 +223,22 @@ test("callN8n: missing or invalid clinic fails BEFORE contacting n8n", async () 
 // Public form routes — clinic is always N8N_CLINIC_ID
 // ─────────────────────────────────────────
 test("public /slots sends clinic_id = N8N_CLINIC_ID in the query", async () => {
-  const r = await call("GET", "/slots", { query: `?date=2026-12-10&clinicId=${OTHER}&clinic_id=${OTHER}` });
+  const r = await call("GET", "/slots", { query: `?date=${D1}&clinicId=${OTHER}&clinic_id=${OTHER}` });
   assert.equal(r.status, 200);
   assert.equal(n8nCalls.length, 1);
   assert.equal(n8nCalls[0].path, "get-slots");
-  assert.deepEqual(n8nCalls[0].query, { date: "2026-12-10", clinic_id: SMILE });
+  assert.deepEqual(n8nCalls[0].query, { date: D1, hours: "00:00-23:30", step: "30", tz_offset: "+05:30", clinic_id: SMILE });
 });
 
 test("public /book sends clinic_id = N8N_CLINIC_ID, ignores browser clinic_id, keeps fields", async () => {
   const r = await call("POST", "/book", {
-    body: { name: "Test", phone: "9876543210", booking_time: "2026-12-10T10:00:00+05:30", service: "Cleaning", mail: "t@example.test", clinic_id: OTHER, clinicId: OTHER },
+    body: { name: "Test", phone: "9876543210", booking_time: `${D1}T10:00:00+05:30`, service: "Cleaning", mail: "t@example.test", clinic_id: OTHER, clinicId: OTHER },
   });
   assert.equal(r.status, 201);
   assert.equal(n8nCalls.length, 1);
   assert.equal(n8nCalls[0].path, "form-book");
   assert.deepEqual(n8nCalls[0].body, {
-    name: "Test", phone: "9876543210", booking_time: "2026-12-10T10:00:00+05:30", service: "Cleaning", mail: "t@example.test", clinic_id: SMILE,
+    name: "Test", phone: "9876543210", booking_time: `${D1}T10:00:00+05:30`, service: "Cleaning", mail: "t@example.test", clinic_id: SMILE,
   });
   assert.equal(db.audit[0].clinic_id, SMILE);
 });
@@ -234,7 +252,7 @@ test("public /find, /reschedule, /cancel: every n8n call carries N8N_CLINIC_ID",
   assert.equal(r.status, 200);
   assert.equal(r.json.data.bookingId, BOOKING.bookingId);
 
-  r = await call("POST", "/reschedule", { body: { ...own, new_booking_time: "2026-12-11T10:00:00+05:30" } });
+  r = await call("POST", "/reschedule", { body: { ...own, new_booking_time: `${D2}T10:00:00+05:30` } });
   assert.equal(r.status, 200);
 
   r = await call("POST", "/cancel", { body: own });
@@ -252,19 +270,19 @@ test("public /find, /reschedule, /cancel: every n8n call carries N8N_CLINIC_ID",
 test("public routes: N8N_CLINIC_ID unset -> 503 and n8n is never called", async () => {
   delete process.env.N8N_CLINIC_ID;
   const results = [
-    await call("GET", "/slots", { query: "?date=2026-12-10" }),
-    await call("POST", "/book", { body: { name: "T", phone: "9876543210", booking_time: "2026-12-10T10:00:00+05:30", service: "C" } }),
+    await call("GET", "/slots", { query: `?date=${D1}` }),
+    await call("POST", "/book", { body: { name: "T", phone: "9876543210", booking_time: `${D1}T10:00:00+05:30`, service: "C" } }),
     await call("POST", "/find", { body: { bookingId: "DENT-1", phone: "9876543210" } }),
     await call("POST", "/reschedule", { body: { bookingId: "DENT-1", phone: "9876543210", new_booking_time: "x" } }),
     await call("POST", "/cancel", { body: { bookingId: "DENT-1", phone: "9876543210" } }),
   ];
   for (const r of results) assert.equal(r.status, 503);
   assert.equal(n8nCalls.length, 0);
-});
+}); 
 
 test("public routes: suspended clinic -> 403 and n8n is never called", async () => {
   db.clinics[SMILE] = "suspended";
-  const r = await call("GET", "/slots", { query: "?date=2026-12-10" });
+  const r = await call("GET", "/slots", { query: `?date=${D1}` });
   assert.equal(r.status, 403);
   const r2 = await call("POST", "/find", { body: { bookingId: "DENT-1", phone: "9876543210" } });
   assert.equal(r2.status, 403);
@@ -295,13 +313,13 @@ test("staff /staff-cancel and /staff-reschedule (receptionist of Smile Dental) s
   assert.equal(r.status, 200);
   r = await call("POST", "/staff-reschedule", {
     user: U.recepSmile,
-    body: { bookingId: "DENT-1", eventId: "evt9", new_booking_time: "2026-12-12T10:00:00+05:30", clinic_id: OTHER },
+    body: { bookingId: "DENT-1", eventId: "evt9", new_booking_time: `${D3}T10:00:00+05:30`, clinic_id: OTHER },
   });
   assert.equal(r.status, 200);
   assert.deepEqual(n8nCalls.map((c) => c.path), ["form-cancel", "form-reschedule"]);
   for (const c of n8nCalls) assert.equal(c.body.clinic_id, SMILE, c.path);
   assert.equal(n8nCalls[0].body.eventId, "evt9");
-  assert.equal(n8nCalls[1].body.new_booking_time, "2026-12-12T10:00:00+05:30");
+  assert.equal(n8nCalls[1].body.new_booking_time, `${D3}T10:00:00+05:30`);
   for (const a of db.audit) assert.equal(a.clinic_id, SMILE);
 });
 
@@ -385,7 +403,7 @@ test("hotfix: /slots and /attendance work when N8N_CLINIC_ID is non-RFC", async 
   const prev = U.adminSmile.clinic_id;
   U.adminSmile.clinic_id = HANDMADE;
   try {
-    const r1 = await call("GET", "/slots", { query: "?date=2026-12-10" });
+    const r1 = await call("GET", "/slots", { query: `?date=${D1}` });
     assert.equal(r1.status, 200);
     const r2 = await call("POST", "/attendance", { user: U.adminSmile, body: { bookingId: "DENT-1", action: "attended" } });
     assert.equal(r2.status, 200);
