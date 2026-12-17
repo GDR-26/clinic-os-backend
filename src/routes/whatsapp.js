@@ -4,6 +4,7 @@ const supabase = require("../config/supabase");
 const { internalAuth } = require("../middleware/internalAuth");
 const { sendError } = require("../utils/response");
 const { getBusinessContext } = require("../controllers/businessSettingsController");
+const { servicePrices } = require("../controllers/catalogController");
 
 const MAX_PHONE_NUMBER_ID_LENGTH = 64;
 
@@ -44,5 +45,9 @@ router.post("/resolve-clinic", internalAuth, async (req, res) => {
 // POST /api/internal/whatsapp/business-context  { clinic_id from resolve-clinic }
 // The business's settings for the WhatsApp AI. Any error = n8n must not run the AI.
 router.post("/business-context", internalAuth, getBusinessContext);
+
+// POST /api/internal/whatsapp/service-prices  { clinic_id from resolve-clinic, service from the AI }
+// Exact prices from this business's own list. The AI can choose the service words, never the business.
+router.post("/service-prices", internalAuth, servicePrices);
 
 module.exports = router;  
