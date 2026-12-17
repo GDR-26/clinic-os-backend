@@ -8,6 +8,7 @@ const router = express.Router();
 const { enforceClinicIsolation } = require("../middleware/clinic");
 const { requireAdmin } = require("../middleware/role");
 const clinicController = require("../controllers/clinicController");
+const businessSettingsController = require("../controllers/businessSettingsController");
 
 router.use(enforceClinicIsolation);
 
@@ -16,5 +17,14 @@ router.get("/", clinicController.getClinic);
 
 // PUT /api/clinic/settings — Update name, email, phone, address (admin only)
 router.put("/settings", requireAdmin, clinicController.updateSettings);
+
+// Business setup: profile, hours, AI receptionist texts, booking rules (view: any staff, edit: admin)
+router.get("/business-settings", businessSettingsController.getSettings);
+router.put("/business-settings", requireAdmin, businessSettingsController.updateSettings);
+
+// Closed dates (holidays). Delete only matches a date of the caller's own business.
+router.get("/closed-dates", businessSettingsController.listClosedDates);
+router.post("/closed-dates", requireAdmin, businessSettingsController.addClosedDate);
+router.delete("/closed-dates/:id", requireAdmin, businessSettingsController.deleteClosedDate);
 
 module.exports = router;
