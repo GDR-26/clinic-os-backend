@@ -3,6 +3,7 @@ const router = express.Router();
 const supabase = require("../config/supabase");
 const { internalAuth } = require("../middleware/internalAuth");
 const { sendError } = require("../utils/response");
+const { getBusinessContext } = require("../controllers/businessSettingsController");
 
 const MAX_PHONE_NUMBER_ID_LENGTH = 64;
 
@@ -39,5 +40,9 @@ router.post("/resolve-clinic", internalAuth, async (req, res) => {
     return sendError(res, "Internal server error.", 500);
   }
 });
+
+// POST /api/internal/whatsapp/business-context  { clinic_id from resolve-clinic }
+// The business's settings for the WhatsApp AI. Any error = n8n must not run the AI.
+router.post("/business-context", internalAuth, getBusinessContext);
 
 module.exports = router;  
