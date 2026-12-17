@@ -35,7 +35,7 @@ const loadBookingRules = async (clinicId) => {
   if (!settings) return null;
   const tz = bookingRules.effectiveRules(settings).timezone;
   const { data: closed, error: closedError } = await supabase
-    .from("business_closed_dates").select("closed_on").eq("clinic_id", clinicId).gte("closed_on", todayIn(tz));
+    .from("business_closed_dates").select("closed_on, reason").eq("clinic_id", clinicId).gte("closed_on", todayIn(tz));
   if (closedError) throw closedError;
   return { settings, closedDates: closed || [] };
 };
@@ -77,7 +77,7 @@ const getSlots = async (req, res) => {
     if (day.reason) {
       return sendSuccess(res, "Slots retrieved", {
         date, available: [], total: 0, closed: day.reason !== "too_soon",
-        message: bookingRules.reasonMessage(day.reason, rules.settings),
+        message: bookingRules.reasonMessage(day.reason, rules.settings, day.note),
       });
     }
 

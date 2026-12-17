@@ -60,13 +60,15 @@ const db = {
   },
   from(table) {
     const filters = [];
+    let cols = null; // like Supabase: only the selected columns come back
+    const pick = (r) => (cols ? Object.fromEntries(cols.map((c) => [c, r[c]])) : { ...r });
     const rows = () => (db.tables[table] || []).filter((r) => filters.every(([k, c, v]) => (k === "eq" ? r[c] === v : r[c] >= v)));
     const chain = {
-      select() { return chain; },
+      select(c) { cols = c ? c.split(",").map((x) => x.trim()) : null; return chain; },
       eq(c, v) { filters.push(["eq", c, v]); return chain; },
       gte(c, v) { filters.push(["gte", c, v]); return chain; },
-      async maybeSingle() { const r = rows(); return { data: r[0] ? { ...r[0] } : null, error: null }; },
-      then(resolve) { resolve({ data: rows().map((r) => ({ ...r })), error: null }); },
+      async maybeSingle() { const r = rows(); return { data: r[0] ? pick(r[0]) : null, error: null }; },
+      then(resolve) { resolve({ data: rows().map(pick), error: null }); },
     };
     return chain;
   },
@@ -213,7 +215,7 @@ test("B7 other time zones and clock changes keep the right offset", () => {
   assert.strictEqual(rules.daySlots({ date: TUE, settings: { ...dubai, timezone: "Not/AZone" }, now: NOW }).slots[0].value, `${TUE}T09:00:00+05:30`, "bad zone -> Asia/Kolkata");
 });
 
-test("B8 public booking info: hours, open days, closed dates in the window (no reasons), active service names", () => {
+test("B8 public booking info: hours, open days, closed dates in the window with reasons, active service names", () => {
   const info = rules.publicBookingInfo({
     settings: SETTINGS_A,
     closedDates: [{ closed_on: TUE, reason: "private" }, { closed_on: TUE }, { closed_on: "2026-12-01" }, { closed_on: "2027-06-01" }],
@@ -221,16 +223,20 @@ test("B8 public booking info: hours, open days, closed dates in the window (no r
     now: NOW,
   });
   assert.deepStrictEqual(info.closed_dates, [TUE]);
+  assert.deepStrictEqual(info.closed_notes, [{ date: TUE, reason: "private" }], "reason shown to customers; one entry per date");
   assert.deepStrictEqual(info.services, ["Cleaning", "Root Canal"]);
   assert.strictEqual(info.hours_text, "Mon-Fri 09:00-13:00 and 14:00-19:00; Sat 09:00-14:00; Sun closed");
   assert.deepStrictEqual(info.open_days, { mon: true, tue: true, wed: true, thu: true, fri: true, sat: true, sun: false });
   assert.deepStrictEqual([info.today, info.last_bookable_date, info.max_days_ahead, info.min_notice_minutes, info.slot_minutes], [MON, "2027-02-03", 30, 60, 30]);
-  assert.ok(!JSON.stringify(info).includes("private"));
+  const odd = rules.publicBookingInfo({ settings: SETTINGS_A, closedDates: [{ closed_on: TUE, reason: "<b>x</b>" }, { closed_on: "2027-01-06", reason: "  Pongal \n holiday " }, { closed_on: "2027-01-07", reason: "" }], now: NOW });
+  assert.deepStrictEqual(odd.closed_notes, [{ date: TUE, reason: null }, { date: "2027-01-06", reason: "Pongal holiday" }, { date: "2027-01-07", reason: null }]);
 });
 
 // ── controllers (fake database + fake n8n) ──
 
 test("B9 /slots: closed day or holiday -> no slots and n8n is NOT called", async () => {
+  const tue = await call(ctl.getSlots, publicReq({ query: { date: TUE } }));
+  assert.strictEqual(tue.body.data.message, "We're closed on that date (Doctor's family function). Please pick another date.");
   for (const date of [SUN, TUE, "2027-01-01", "2027-03-01"]) {
     const res = await call(ctl.getSlots, publicReq({ query: { date } }));
     assert.strictEqual(res.statusCode, 200, date);
@@ -272,6 +278,9 @@ test("B12 /book: bad times refused before n8n; a good time is booked", async () 
     assert.strictEqual(res.body.success, false);
   }
   assert.strictEqual(n8nCalls.length, 0);
+  const holiday = await call(ctl.bookAppointment, publicReq({ body: { ...body, booking_time: "2027-01-05T10:00:00+05:30" } }));
+  assert.match(holiday.body.message, /\(Doctor's family function\)/);
+  assert.strictEqual(n8nCalls.length, 0);
   const ok = await call(ctl.bookAppointment, publicReq({ body: { ...body, booking_time: "2027-01-06T09:30:00+05:30" } }));
   assert.strictEqual(ok.statusCode, 201);
   assert.deepStrictEqual(n8nCalls.map((c) => c.path), ["form-book"]);
@@ -288,12 +297,13 @@ test("B13 /reschedule: public needs notice; staff may move to soon, never to a c
   assert.deepStrictEqual(n8nCalls.map((c) => c.path), ["form-reschedule"]);
 });
 
-test("B14 /booking-info: own business only, active services only, no closed-date reasons", async () => {
+test("B14 /booking-info: own business only, active services only, own closed dates with reasons", async () => {
   const res = await call(ctl.getBookingInfo, publicReq({ query: { clinic_id: CLINIC_B } }));
   assert.strictEqual(res.statusCode, 200);
   const d = res.body.data;
   assert.deepStrictEqual(d.services, ["Cleaning", "Root Canal"]);
   assert.deepStrictEqual(d.closed_dates, [TUE]);
+  assert.deepStrictEqual(d.closed_notes, [{ date: TUE, reason: "Doctor's family function" }]);
   const text = JSON.stringify(d);
-  for (const leak of ["family", "Hair spa", "Toothbrush", "Old offer", "B only", CLINIC_A, CLINIC_B]) assert.ok(!text.includes(leak), leak);
+  for (const leak of ["Hair spa", "Toothbrush", "Old offer", "B only", CLINIC_A, CLINIC_B]) assert.ok(!text.includes(leak), leak);
 });
