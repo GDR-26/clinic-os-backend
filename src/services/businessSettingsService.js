@@ -20,6 +20,7 @@
  */
 
 const { REMINDER_COLUMNS, REMINDER_DEFAULTS, checkReminderUpdates } = require("./reminderService");
+const { CHAT_COLUMNS, CHAT_DEFAULTS, checkChatSettingUpdates } = require("./chatService");
 
 // One list of business types. The type only pre-fills words; it never changes code paths.
 const BUSINESS_TYPES = {
@@ -49,7 +50,8 @@ const SETTINGS_COLUMNS = [
 
 // The Settings page also reads the reminder columns (Settings Batch D). Kept OUT of SETTINGS_COLUMNS
 // on purpose: WhatsApp and booking keep working even if the Batch D SQL is missing.
-const ALL_SETTINGS_COLUMNS = `${SETTINGS_COLUMNS}, ${REMINDER_COLUMNS.join(", ")}`;
+// Same for the AI Receptionist columns (chat keep-time, AI restart after a handover).
+const ALL_SETTINGS_COLUMNS = `${SETTINGS_COLUMNS}, ${REMINDER_COLUMNS.join(", ")}, ${CHAT_COLUMNS.join(", ")}`;
 
 // What a business sees before it has saved anything (same as the database defaults).
 const DEFAULT_SETTINGS = Object.freeze({
@@ -57,7 +59,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   website_url: null, maps_url: null, review_url: null, booking_url: null,
   assistant_name: null, greeting: null, tone: "friendly", handover_phone: null, emergency_note: null,
   extra_rules: [], weekly_hours: {}, slot_step_minutes: 30, min_notice_minutes: 60, max_days_ahead: 30,
-  gap_minutes: 0, updated_at: null, ...REMINDER_DEFAULTS,
+  gap_minutes: 0, updated_at: null, ...REMINDER_DEFAULTS, ...CHAT_DEFAULTS,
 });
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -229,7 +231,10 @@ const buildSettingsUpdates = (body = {}, { isSuperAdmin = false } = {}) => {
     if (has("gap_minutes")) take("gap_minutes", intIn(body.gap_minutes, "Gap between appointments", { min: 0, max: 120 }));
     const reminders = checkReminderUpdates(body);
     if (reminders.error) return { error: reminders.error, status: 400 };
-    Object.assign(u, reminders.updates);    
+    Object.assign(u, reminders.updates); 
+    const chat = checkChatSettingUpdates(body);
+    if (chat.error) return { error: chat.error, status: 400 };
+    Object.assign(u, chat.updates);       
   } catch (err) {
     return { error: err.message, status: err.status || 400 };
   }

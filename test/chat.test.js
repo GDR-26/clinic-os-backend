@@ -1,0 +1,480 @@
+"use strict";
+/**
+ * ============================================================
+ * FILE: test/chat.test.js
+ * PURPOSE: Tests for the AI Receptionist backend: WhatsApp chat log, handovers to staff, staff
+ * emails, the app's chat pages and the two chat settings.
+ *
+ * WHY THIS FILE EXISTS:
+ * Proves every value is checked before it is saved, that a business only ever sees and changes its
+ * OWN chats and handovers (another business's id = "not found"), that a message WhatsApp delivers
+ * twice is answered once, that a paused chat is reported as paused, and that a failed email never
+ * breaks a handover.
+ *
+ * HOW IT CONNECTS:
+ * Covers src/services/chatService.js, src/controllers/chatController.js, the routes in
+ * src/routes/chat.js + src/routes/chatInternal.js and the settings wiring in
+ * businessSettingsService.js. Uses a FAKE in-memory database. The database's own rules (locks,
+ * one open handover, 24/48 h, purge) are proven separately by the SQL test harness in
+ * project-files/ai-receptionist/sql/test-harness.
+ * Run: node --test test/chat.test.js
+ * ============================================================
+ */
+const test = require("node:test");
+const assert = require("node:assert");
+const path = require("node:path");
+
+const A = "11111111-1111-4111-8111-111111111111";
+const B = "22222222-2222-4222-8222-222222222222";
+const S = "33333333-3333-4333-8333-333333333333"; // suspended
+const ADMIN_A = "a0000000-0000-4000-8000-000000000001";
+const RECEPTION_A = "a0000000-0000-4000-8000-000000000002";
+const ADMIN_B = "b0000000-0000-4000-8000-000000000001";
+const CHAT_B = "b0000000-0000-4000-8000-0000000000c1";
+
+let seq = 0;
+const uid = () => `f0000000-0000-4000-8000-${String(++seq).padStart(12, "0")}`;
+
+const seed = () => ({
+  clinics: [
+    { id: A, name: "Smile <Dental>", status: "active", phone: "+91 40 1234 5678" },
+    { id: B, name: "Glow Salon", status: "active", phone: null },
+    { id: S, name: "Paused", status: "suspended", phone: null },
+  ],
+  business_settings: [
+    { clinic_id: A, handover_phone: "+91 98480 00000", emergency_note: null, escalation_auto_resume_hours: 0 },
+    { clinic_id: B, handover_phone: null, emergency_note: null, escalation_auto_resume_hours: 24 },
+  ],
+  users: [
+    { id: ADMIN_A, clinic_id: A, role: "admin", status: "active", email: "owner@smile.test" },
+    { id: "a0000000-0000-4000-8000-000000000009", clinic_id: A, role: "admin", status: "disabled", email: "old@smile.test" },
+    { id: RECEPTION_A, clinic_id: A, role: "receptionist", status: "active", email: "desk@smile.test" },
+    { id: ADMIN_B, clinic_id: B, role: "admin", status: "active", email: "owner@glow.test" },
+  ],
+  chat_conversations: [
+    { id: CHAT_B, clinic_id: B, customer_phone: "919999999999", customer_name: "Asha at B", last_message_at: "2026-12-19T08:00:00.000Z", created_at: "2026-12-19T08:00:00.000Z" },
+  ],
+  chat_messages: [
+    { id: uid(), clinic_id: B, conversation_id: CHAT_B, direction: "in", sender: "customer", body: "B secret", wa_message_id: "wamid.B1", created_at: "2026-12-19T08:00:00.000Z" },
+  ],
+  chat_escalations: [],
+  audit_logs: [],
+});
+
+// ── fake database (only what the chat code uses) ──
+const db = {
+  tables: {},
+  rpcCalls: [],
+  failNext: null, // { table, op } -> that call returns an error once
+  reset() { this.tables = seed(); this.rpcCalls = []; this.failNext = null; },
+  async rpc(name, args) {
+    db.rpcCalls.push({ name, args });
+    const t = db.tables;
+    if (name === "chat_ai_paused") {
+      const now = Date.now();
+      return { data: t.chat_escalations.some((e) => e.clinic_id === args.p_clinic_id && e.conversation_id === args.p_conversation_id
+        && e.status === "open" && (!e.auto_resume_at || Date.parse(e.auto_resume_at) > now)), error: null };
+    }
+    if (name === "open_chat_escalation") { // same contract as the SQL function (its rules are tested in SQL)
+      const chat = t.chat_conversations.find((c) => c.id === args.p_conversation_id && c.clinic_id === args.p_clinic_id);
+      if (!chat) return { data: null, error: { code: "P0002", message: "conversation_not_found" } };
+      const open = t.chat_escalations.find((e) => e.conversation_id === chat.id && e.status === "open");
+      if (open) return { data: { status: "already_open", escalation_id: open.id, type: open.type, auto_resume_at: open.auto_resume_at, closed_expired: 0 }, error: null };
+      const s = t.business_settings.find((r) => r.clinic_id === args.p_clinic_id);
+      const hours = ["complaint", "urgent_safety"].includes(args.p_type) ? 0 : (s && s.escalation_auto_resume_hours) || 0;
+      const row = { id: uid(), clinic_id: args.p_clinic_id, conversation_id: chat.id, type: args.p_type, reason: args.p_reason, status: "open",
+        created_at: new Date().toISOString(), auto_resume_at: hours ? new Date(Date.now() + hours * 3600e3).toISOString() : null, alert_count: 0, last_alert_at: null };
+      t.chat_escalations.push(row);
+      return { data: { status: "created", escalation_id: row.id, type: row.type, auto_resume_at: row.auto_resume_at, closed_expired: 0 }, error: null };
+    }
+    if (name === "purge_old_chat_data") return { data: { resumed: 0, messages: 0, conversations: 0, escalations: 0, knowledge_gaps: 0 }, error: null };
+    return { data: null, error: { code: "42883" } };
+  },
+  from(table) {
+    const q = { table, op: "select", filters: [], payload: null };
+    const val = (row, c) => row[c];
+    const test1 = ([kind, c, v], row) => {
+      const x = val(row, c);
+      if (kind === "eq") return typeof x === "string" && typeof v === "string" ? x.toLowerCase() === v.toLowerCase() : x === v;
+      if (kind === "in") return v.includes(x);
+      if (kind === "lt") return x < v;
+      if (kind === "like") return typeof x === "string" && x.includes(v.replace(/%/g, ""));
+      if (kind === "ilike") return typeof x === "string" && x.toLowerCase().includes(v.replace(/%/g, "").toLowerCase());
+      return false;
+    };
+    const matches = () => (db.tables[table] || []).filter((row) => q.filters.every((f) => test1(f, row)));
+    const pick = (row) => {
+      if (!row || !q.columns) return row ? { ...row } : row;
+      const out = {};
+      for (const c of q.columns.split(",").map((x) => x.trim())) out[c] = row[c];
+      return out;
+    };
+    const run = () => {
+      if (db.failNext && db.failNext.table === table && db.failNext.op === q.op) { db.failNext = null; return { rows: [], error: { code: "XX000" } }; }
+      const rows0 = db.tables[table];
+      if (q.op === "insert") {
+        if (table === "chat_escalations") return { rows: [], error: { code: "42501" } }; // like the live grants: no direct insert
+        if (table === "chat_messages" && q.payload.wa_message_id
+          && rows0.some((r) => r.clinic_id === q.payload.clinic_id && r.wa_message_id === q.payload.wa_message_id)) return { rows: [], error: { code: "23505" } };
+        const row = { id: uid(), created_at: new Date().toISOString(), ...q.payload };
+        rows0.push(row);
+        return { rows: [row] };
+      }
+      if (q.op === "upsert") {
+        const keys = q.opts.onConflict.split(",");
+        const existing = rows0.find((r) => keys.every((k) => r[k] === q.payload[k]));
+        if (existing) { Object.assign(existing, q.payload); return { rows: [existing] }; }
+        const row = { id: uid(), created_at: new Date().toISOString(), customer_name: null, ...q.payload };
+        rows0.push(row);
+        return { rows: [row] };
+      }
+      let rows = matches();
+      if (q.op === "update") rows.forEach((r) => Object.assign(r, q.payload));
+      if (q.order) rows = [...rows].sort((a, b) => (a[q.order] < b[q.order] ? -1 : a[q.order] > b[q.order] ? 1 : 0) * (q.asc ? 1 : -1));
+      if (q.limit) rows = rows.slice(0, q.limit);
+      return { rows };
+    };
+    const chain = {
+      select(cols) { q.columns = cols; return chain; },
+      eq(c, v) { q.filters.push(["eq", c, v]); return chain; },
+      in(c, v) { q.filters.push(["in", c, v]); return chain; },
+      lt(c, v) { q.filters.push(["lt", c, v]); return chain; },
+      like(c, v) { q.filters.push(["like", c, v]); return chain; },
+      ilike(c, v) { q.filters.push(["ilike", c, v]); return chain; },
+      order(c, o = {}) { q.order = c; q.asc = o.ascending !== false; return chain; },
+      limit(n) { q.limit = n; return chain; },
+      update(p) { q.op = "update"; q.payload = p; return chain; },
+      upsert(p, opts) { q.op = "upsert"; q.payload = p; q.opts = opts; return chain; },
+      insert(p) { q.op = "insert"; q.payload = p; return chain; },
+      async maybeSingle() {
+        const { rows, error } = run();
+        if (error) return { data: null, error };
+        if (rows.length > 1) return { data: null, error: { message: "multiple rows" } };
+        return { data: pick(rows[0]) || null, error: null };
+      },
+      async single() {
+        const { rows, error } = run();
+        if (error) return { data: null, error };
+        if (rows.length !== 1) return { data: null, error: { message: "not exactly one row" } };
+        return { data: pick(rows[0]), error: null };
+      },
+      then(resolve, reject) {
+        try { const { rows, error } = run(); resolve({ data: error ? null : rows.map(pick), error: error || null }); } catch (e) { reject(e); }
+      },
+    };
+    return chain;
+  },
+};
+
+const supabasePath = path.join(__dirname, "..", "src", "config", "supabase.js");
+require.cache[supabasePath] = { id: supabasePath, filename: supabasePath, loaded: true, exports: db };
+const auditPath = path.join(__dirname, "..", "src", "middleware", "audit.js");
+const realAudit = require(auditPath);
+const audits = [];
+require.cache[auditPath].exports = { ...realAudit, createAuditLog: async (e) => { audits.push(e); } };
+const emailPath = path.join(__dirname, "..", "src", "services", "emailService.js");
+const realEmail = require(emailPath);
+const emails = [];
+let emailFails = false;
+require.cache[emailPath].exports = { ...realEmail, sendEmail: async (m) => { if (emailFails) throw new Error("webhook down"); emails.push(m); return {}; } };
+
+const svc = require("../src/services/chatService");
+const ctl = require("../src/controllers/chatController");
+const settingsSvc = require("../src/services/businessSettingsService");
+
+const fakeRes = () => {
+  const res = { statusCode: null, body: null };
+  res.status = (c) => { res.statusCode = c; return res; };
+  res.json = (b) => { res.body = b; return res; };
+  return res;
+};
+const internal = (body) => ({ body, headers: {}, query: {}, params: {} });
+const staff = ({ clinicId = A, role = "admin", userId = ADMIN_A, body = {}, params = {}, query = {}, superAdmin = false } = {}) =>
+  ({ user: { id: userId, role: superAdmin ? "super_admin" : role, clinicId: superAdmin ? null : clinicId }, clinicId: superAdmin ? (query.clinicId || null) : clinicId,
+    isSuperAdmin: superAdmin, body, params, query, headers: {}, connection: {} });
+const call = async (fn, r) => { const res = fakeRes(); await fn(r, res); return res; };
+const msgIn = (extra = {}) => internal({ clinic_id: A, customer_phone: "+91 98765 43210", customer_name: "Ravi", body: "Do you have parking?", wa_message_id: `wamid.${++seq}`, ...extra });
+
+test.beforeEach(() => { db.reset(); audits.length = 0; emails.length = 0; emailFails = false; });
+
+// ── rules (no database) ──
+
+test("H1 incoming message is checked: phone digits only, text cleaned and cut, bad ids refused", () => {
+  const ok = svc.checkIncoming({ customer_phone: "+91 98765-43210", customer_name: " Ravi\nKumar ", body: "  hi\r\nthere\u0007 ", wa_message_id: "wamid.HBgM=" });
+  assert.deepStrictEqual(ok.value, { customer_phone: "919876543210", customer_name: "Ravi Kumar", body: "hi\nthere", wa_message_id: "wamid.HBgM=" });
+  assert.strictEqual(Array.from(svc.checkIncoming({ customer_phone: "919876543210", body: "అ".repeat(5000) }).value.body).length, 4096);
+  for (const bad of [{}, { customer_phone: "12", body: "x" }, { customer_phone: "91987654321012345", body: "x" }, { customer_phone: "abc", body: "x" },
+    { customer_phone: "919876543210", body: "   " }, { customer_phone: "919876543210", body: 5 }, { customer_phone: "919876543210", body: "x", wa_message_id: "<script>" }]) {
+    assert.ok(svc.checkIncoming(bad).error, JSON.stringify(bad));
+  }
+  assert.strictEqual(svc.checkIncoming({ customer_phone: "919876543210", body: "x", customer_name: "\u0000 " }).value.customer_name, null);
+});
+
+test("H2 handover tool input: only the 4 types, a short one-line reason, a real chat id", () => {
+  const ok = svc.checkEscalation({ type: "complaint", reason: " Unhappy\nwith the bill ", conversation_id: CHAT_B.toUpperCase(), clinic_id: B });
+  assert.deepStrictEqual(ok.value, { type: "complaint", reason: "Unhappy with the bill", conversation_id: CHAT_B });
+  assert.strictEqual(Array.from(svc.checkEscalation({ type: "cant_answer", reason: "x".repeat(500), conversation_id: CHAT_B }).value.reason).length, 200);
+  for (const bad of [{ type: "refund", reason: "abc", conversation_id: CHAT_B }, { type: "complaint", reason: "ab", conversation_id: CHAT_B },
+    { type: "complaint", reason: "abc", conversation_id: "1" }, { type: "__proto__", reason: "abc", conversation_id: CHAT_B }, {}]) {
+    assert.ok(svc.checkEscalation(bad).error, JSON.stringify(bad));
+  }
+});
+
+test("H3 customer reply after a handover: fixed texts, phone and emergency note only from Settings", () => {
+  assert.match(svc.handoverReply("asked_for_person", { handoverPhone: "+91 1" }), /staff member will get back to you here soon\. If it's urgent, you can also call us on \+91 1\.$/);
+  assert.match(svc.handoverReply("complaint"), /^I'm sorry about this\./);
+  assert.match(svc.handoverReply("urgent_safety"), /medical emergency, please contact your nearest emergency service now\.$/);
+  assert.match(svc.handoverReply("urgent_safety", { emergencyNote: "Call Dr Rao on 1234.", handoverPhone: "999" }), /Call Dr Rao on 1234\. You can also call us on 999\.$/);
+});
+
+test("H4 staff reminder emails: 4 hours after the first, then daily, never for resolved, at most 30", () => {
+  const now = new Date("2026-12-19T12:00:00Z");
+  const h = (n) => new Date(now.getTime() - n * 3600e3).toISOString();
+  assert.strictEqual(svc.reminderDue({ status: "open", alert_count: 0, last_alert_at: null }, now), true); // first email failed: retry
+  assert.strictEqual(svc.reminderDue({ status: "open", alert_count: 1, last_alert_at: h(3.9) }, now), false);
+  assert.strictEqual(svc.reminderDue({ status: "open", alert_count: 1, last_alert_at: h(4) }, now), true);
+  assert.strictEqual(svc.reminderDue({ status: "open", alert_count: 2, last_alert_at: h(23) }, now), false);
+  assert.strictEqual(svc.reminderDue({ status: "open", alert_count: 2, last_alert_at: h(24) }, now), true);
+  assert.strictEqual(svc.reminderDue({ status: "resolved", alert_count: 1, last_alert_at: h(99) }, now), false);
+  assert.strictEqual(svc.reminderDue({ status: "open", alert_count: 30, last_alert_at: h(99) }, now), false);
+});
+
+test("H5 settings: keep-time and AI restart only from the allowed lists; shown with defaults", () => {
+  assert.deepStrictEqual(settingsSvc.buildSettingsUpdates({ chat_retention_days: 90, escalation_auto_resume_hours: 24 }).updates, { chat_retention_days: 90, escalation_auto_resume_hours: 24 });
+  for (const bad of [{ chat_retention_days: 7 }, { chat_retention_days: "30" }, { escalation_auto_resume_hours: 12 }, { escalation_auto_resume_hours: null }]) {
+    assert.ok(settingsSvc.buildSettingsUpdates(bad).error, JSON.stringify(bad));
+  }
+  const shown = settingsSvc.toPublicSettings(null);
+  assert.strictEqual(shown.chat_retention_days, 30);
+  assert.strictEqual(shown.escalation_auto_resume_hours, 0);
+  assert.match(settingsSvc.ALL_SETTINGS_COLUMNS, /chat_retention_days, escalation_auto_resume_hours$/);
+  assert.ok(!settingsSvc.SETTINGS_COLUMNS.includes("chat_"), "WhatsApp context must not depend on the chat columns");
+});
+
+// ── n8n endpoints ──
+
+test("H6 message-in: creates the chat once per customer, saves the text, AI not paused", async () => {
+  const r1 = await call(ctl.messageIn, msgIn());
+  assert.strictEqual(r1.statusCode, 200);
+  assert.strictEqual(r1.body.data.duplicate, false);
+  assert.strictEqual(r1.body.data.ai_paused, false);
+  const r2 = await call(ctl.messageIn, msgIn({ body: "And the price?", customer_name: undefined }));
+  assert.strictEqual(r2.body.data.conversation_id, r1.body.data.conversation_id);
+  const chats = db.tables.chat_conversations.filter((c) => c.clinic_id === A);
+  assert.strictEqual(chats.length, 1);
+  assert.strictEqual(chats[0].customer_phone, "919876543210");
+  assert.strictEqual(chats[0].customer_name, "Ravi", "a later message without a name keeps the saved name");
+  assert.deepStrictEqual(db.tables.chat_messages.filter((m) => m.clinic_id === A).map((m) => [m.direction, m.sender, m.body]),
+    [["in", "customer", "Do you have parking?"], ["in", "customer", "And the price?"]]);
+});
+
+test("H7 message-in: the same WhatsApp message twice is saved once and reported as duplicate", async () => {
+  await call(ctl.messageIn, msgIn({ wa_message_id: "wamid.SAME" }));
+  const again = await call(ctl.messageIn, msgIn({ wa_message_id: "wamid.SAME" }));
+  assert.strictEqual(again.statusCode, 200);
+  assert.strictEqual(again.body.data.duplicate, true);
+  assert.strictEqual(db.tables.chat_messages.filter((m) => m.wa_message_id === "wamid.SAME").length, 1);
+  // the same wamid at ANOTHER business is not a duplicate of this one
+  const other = await call(ctl.messageIn, msgIn({ clinic_id: B, wa_message_id: "wamid.B1" }));
+  assert.strictEqual(other.body.data.duplicate, true, "B already has wamid.B1");
+  const fresh = await call(ctl.messageIn, msgIn({ clinic_id: A, wa_message_id: "wamid.B1" }));
+  assert.strictEqual(fresh.body.data.duplicate, false);
+});
+
+test("H8 message-in: unknown, suspended or missing business refused; bad input 400; DB error 500 without details", async () => {
+  assert.strictEqual((await call(ctl.messageIn, msgIn({ clinic_id: "44444444-4444-4444-8444-444444444444" }))).statusCode, 404);
+  assert.strictEqual((await call(ctl.messageIn, msgIn({ clinic_id: S }))).statusCode, 403);
+  assert.strictEqual((await call(ctl.messageIn, msgIn({ clinic_id: undefined }))).statusCode, 400);
+  assert.strictEqual((await call(ctl.messageIn, msgIn({ customer_phone: "x" }))).statusCode, 400);
+  db.failNext = { table: "chat_messages", op: "insert" };
+  const err = await call(ctl.messageIn, msgIn());
+  assert.strictEqual(err.statusCode, 500);
+  assert.ok(!JSON.stringify(err.body).includes("XX000"));
+  assert.strictEqual(db.tables.chat_conversations.filter((c) => c.clinic_id === S).length, 0);
+});
+
+test("H9 message-out: saved only into a chat of the SAME business; sender ai or system only", async () => {
+  const chatId = (await call(ctl.messageIn, msgIn())).body.data.conversation_id;
+  const ok = await call(ctl.messageOut, internal({ clinic_id: A, conversation_id: chatId, body: "Yes, free parking." }));
+  assert.strictEqual(ok.statusCode, 200);
+  const cross = await call(ctl.messageOut, internal({ clinic_id: A, conversation_id: CHAT_B, body: "leak" }));
+  assert.strictEqual(cross.statusCode, 404);
+  assert.ok(!db.tables.chat_messages.some((m) => m.body === "leak"));
+  assert.strictEqual((await call(ctl.messageOut, internal({ clinic_id: A, conversation_id: chatId, body: "x", sender: "staff" }))).statusCode, 400);
+  assert.strictEqual((await call(ctl.messageOut, internal({ clinic_id: A, conversation_id: chatId, body: "x", sender: "customer" }))).statusCode, 400);
+  const out = db.tables.chat_messages.find((m) => m.body === "Yes, free parking.");
+  assert.deepStrictEqual([out.direction, out.sender, out.clinic_id], ["out", "ai", A]);
+});
+
+test("H10 escalate: created -> admins emailed (not disabled ones, not other roles), customer reply returned, AI paused", async () => {
+  const chatId = (await call(ctl.messageIn, msgIn())).body.data.conversation_id;
+  const r = await call(ctl.escalate, internal({ clinic_id: A, conversation_id: chatId, type: "asked_for_person", reason: "Wants to talk to the <b>doctor</b>" }));
+  assert.strictEqual(r.statusCode, 200);
+  assert.strictEqual(r.body.data.status, "created");
+  assert.strictEqual(r.body.data.alert_sent, true);
+  assert.match(r.body.data.reply, /call us on \+91 98480 00000/, "handover phone from Settings");
+  assert.deepStrictEqual(emails.map((e) => e.to), ["owner@smile.test"]);
+  assert.ok(emails[0].html.includes("&lt;b&gt;doctor&lt;/b&gt;") && !emails[0].html.includes("<b>doctor"), "AI text is escaped");
+  assert.ok(emails[0].html.includes("Smile &lt;Dental&gt;"), "business name is escaped");
+  assert.ok(!emails[0].html.includes("Do you have parking"), "no chat text in emails");
+  const esc = db.tables.chat_escalations[0];
+  assert.strictEqual(esc.alert_count, 1);
+  assert.ok(esc.last_alert_at);
+  const next = await call(ctl.messageIn, msgIn({ body: "hello?" }));
+  assert.strictEqual(next.body.data.ai_paused, true);
+});
+
+test("H11 escalate: a second request = already_open, no second email; business B gets its 24 h restart", async () => {
+  const chatId = (await call(ctl.messageIn, msgIn())).body.data.conversation_id;
+  await call(ctl.escalate, internal({ clinic_id: A, conversation_id: chatId, type: "complaint", reason: "Rude staff" }));
+  const again = await call(ctl.escalate, internal({ clinic_id: A, conversation_id: chatId, type: "asked_for_person", reason: "Call me" }));
+  assert.strictEqual(again.body.data.status, "already_open");
+  assert.strictEqual(again.body.data.type, "complaint");
+  assert.match(again.body.data.reply, /^I'm sorry about this/, "reply matches the OPEN handover's type");
+  assert.strictEqual(emails.length, 1);
+  const rb = await call(ctl.escalate, internal({ clinic_id: B, conversation_id: CHAT_B, type: "cant_answer", reason: "No info" }));
+  assert.ok(rb.body.data.auto_resume_at, "B restarts after 24 h");
+  assert.match(rb.body.data.reply, /get back to you here soon\.$/, "no phone set at B");
+});
+
+test("H12 escalate: another business's chat is 'not found'; the AI cannot choose the business", async () => {
+  const r = await call(ctl.escalate, internal({ clinic_id: A, conversation_id: CHAT_B, type: "complaint", reason: "Trying B's chat" }));
+  assert.strictEqual(r.statusCode, 404);
+  assert.strictEqual(db.tables.chat_escalations.length, 0);
+  assert.strictEqual(db.rpcCalls[0].args.p_clinic_id, A);
+  assert.strictEqual((await call(ctl.escalate, internal({ clinic_id: S, conversation_id: CHAT_B, type: "complaint", reason: "abc" }))).statusCode, 403);
+  assert.strictEqual((await call(ctl.escalate, internal({ clinic_id: A, conversation_id: CHAT_B, type: "refund", reason: "abc" }))).statusCode, 400);
+});
+
+test("H13 escalate: email webhook down -> handover still recorded, customer still answered, alert_sent false, retried hourly", async () => {
+  const chatId = (await call(ctl.messageIn, msgIn())).body.data.conversation_id;
+  emailFails = true;
+  const r = await call(ctl.escalate, internal({ clinic_id: A, conversation_id: chatId, type: "urgent_safety", reason: "Swelling and fever" }));
+  assert.strictEqual(r.statusCode, 200);
+  assert.strictEqual(r.body.data.status, "created");
+  assert.strictEqual(r.body.data.alert_sent, false);
+  assert.match(r.body.data.reply, /emergency/);
+  assert.strictEqual(db.tables.chat_escalations[0].alert_count, 0);
+  emailFails = false;
+  const hk = await call(ctl.housekeeping, internal({}));
+  assert.strictEqual(hk.statusCode, 200);
+  assert.strictEqual(hk.body.data.reminders_sent, 1);
+  assert.strictEqual(db.tables.chat_escalations[0].alert_count, 1);
+  assert.ok(!emails[0].subject.startsWith("Reminder"), "the retried first email is not called a reminder");
+});
+
+test("H14 housekeeping: purge runs; reminder only when due; resolved and suspended businesses get none", async () => {
+  const chatId = (await call(ctl.messageIn, msgIn())).body.data.conversation_id;
+  await call(ctl.escalate, internal({ clinic_id: A, conversation_id: chatId, type: "asked_for_person", reason: "Call me" }));
+  emails.length = 0;
+  let hk = await call(ctl.housekeeping, internal({}));
+  assert.strictEqual(hk.body.data.reminders_sent, 0, "not due yet");
+  assert.ok(db.rpcCalls.some((c) => c.name === "purge_old_chat_data"));
+  db.tables.chat_escalations[0].last_alert_at = new Date(Date.now() - 5 * 3600e3).toISOString();
+  db.tables.users.push({ id: uid(), clinic_id: S, role: "admin", status: "active", email: "owner@paused.test" });
+  db.tables.chat_escalations.push({ id: uid(), clinic_id: S, conversation_id: null, type: "complaint", reason: "x", status: "open", created_at: new Date(0).toISOString(), alert_count: 0, last_alert_at: null });
+  hk = await call(ctl.housekeeping, internal({}));
+  assert.strictEqual(hk.body.data.reminders_sent, 1);
+  assert.match(emails[0].subject, /^Reminder: Asked to talk to a person/);
+  assert.deepStrictEqual(emails.map((m) => m.to), ["owner@smile.test"], "a suspended business gets no emails");
+  assert.strictEqual(db.tables.chat_escalations[0].alert_count, 2);
+});
+
+// ── app endpoints ──
+
+const twoChats = async () => {
+  const c1 = (await call(ctl.messageIn, msgIn({ customer_phone: "919000000001", customer_name: "Ravi" }))).body.data.conversation_id;
+  const c2 = (await call(ctl.messageIn, msgIn({ customer_phone: "919000000002", customer_name: "Meena" }))).body.data.conversation_id;
+  db.tables.chat_conversations.find((c) => c.id === c1).last_message_at = "2026-12-19T09:00:00.000Z";
+  db.tables.chat_conversations.find((c) => c.id === c2).last_message_at = "2026-12-19T10:00:00.000Z";
+  return { c1, c2 };
+};
+
+test("H15 chat list: only own business, newest first, search by name or phone digits, paused filter", async () => {
+  const { c1, c2 } = await twoChats();
+  await call(ctl.escalate, internal({ clinic_id: A, conversation_id: c1, type: "asked_for_person", reason: "Call me" }));
+  const all = await call(ctl.listConversations, staff());
+  assert.deepStrictEqual(all.body.data.conversations.map((c) => c.id), [c2, c1]);
+  assert.ok(!all.body.data.conversations.some((c) => c.id === CHAT_B));
+  assert.strictEqual(all.body.data.conversations[1].handover.ai_paused, true);
+  assert.strictEqual(all.body.data.conversations[0].handover, null);
+  assert.deepStrictEqual((await call(ctl.listConversations, staff({ query: { search: "mee" } }))).body.data.conversations.map((c) => c.id), [c2]);
+  assert.deepStrictEqual((await call(ctl.listConversations, staff({ query: { search: "0000001" } }))).body.data.conversations.map((c) => c.id), [c1]);
+  assert.deepStrictEqual((await call(ctl.listConversations, staff({ query: { filter: "paused" } }))).body.data.conversations.map((c) => c.id), [c1]);
+  assert.strictEqual((await call(ctl.listConversations, staff({ query: { search: "Asha" } }))).body.data.conversations.length, 0, "B's customer never shows");
+  assert.strictEqual((await call(ctl.listConversations, staff({ query: { filter: "x" } }))).statusCode, 400);
+  assert.strictEqual((await call(ctl.listConversations, staff({ query: { before: "yesterday-ish" } }))).statusCode, 400);
+  assert.strictEqual(ctl.cleanSearch("a%b,c.or(id.eq.1)"), "a b c or id eq 1");
+});
+
+test("H16 one chat: own business only; another business's chat id = 404; newest first", async () => {
+  const { c1 } = await twoChats();
+  await call(ctl.messageOut, internal({ clinic_id: A, conversation_id: c1, body: "Reply 1" }));
+  const r = await call(ctl.listMessages, staff({ params: { id: c1 } }));
+  assert.strictEqual(r.statusCode, 200);
+  assert.strictEqual(r.body.data.conversation.customer_name, "Ravi");
+  assert.strictEqual(r.body.data.messages.length, 2);
+  const cross = await call(ctl.listMessages, staff({ params: { id: CHAT_B } }));
+  assert.strictEqual(cross.statusCode, 404);
+  assert.ok(!JSON.stringify(cross.body).includes("B secret"));
+  assert.strictEqual((await call(ctl.listMessages, staff({ params: { id: "1 or 1=1" } }))).statusCode, 400);
+});
+
+test("H17 super admins are refused on every chat page (chats are private to the business)", async () => {
+  for (const fn of [ctl.summary, ctl.listConversations, ctl.listEscalations]) {
+    assert.strictEqual((await call(fn, staff({ superAdmin: true, query: { clinicId: A } }))).statusCode, 403);
+  }
+  assert.strictEqual((await call(ctl.listMessages, staff({ superAdmin: true, query: { clinicId: B }, params: { id: CHAT_B } }))).statusCode, 403);
+  assert.strictEqual((await call(ctl.resolveEscalation, staff({ superAdmin: true, query: { clinicId: A }, params: { id: CHAT_B } }))).statusCode, 403);
+});
+
+test("H18 resolve: staff of the same business (any role); AI back on; audit; twice = 409; other business = 409 and untouched", async () => {
+  const { c1 } = await twoChats();
+  const e = (await call(ctl.escalate, internal({ clinic_id: A, conversation_id: c1, type: "complaint", reason: "Rude staff" }))).body.data.escalation_id;
+  const eb = (await call(ctl.escalate, internal({ clinic_id: B, conversation_id: CHAT_B, type: "complaint", reason: "B issue" }))).body.data.escalation_id;
+  assert.strictEqual((await call(ctl.summary, staff())).body.data.open_handovers, 1);
+  const crossTry = await call(ctl.resolveEscalation, staff({ params: { id: eb } }));
+  assert.strictEqual(crossTry.statusCode, 409);
+  assert.strictEqual(db.tables.chat_escalations.find((x) => x.id === eb).status, "open");
+  const tooLong = await call(ctl.resolveEscalation, staff({ params: { id: e }, body: { note: "x".repeat(301) } }));
+  assert.strictEqual(tooLong.statusCode, 400);
+  const ok = await call(ctl.resolveEscalation, staff({ role: "receptionist", userId: RECEPTION_A, params: { id: e }, body: { note: " Called her,\nsorted " } }));
+  assert.strictEqual(ok.statusCode, 200);
+  const row = db.tables.chat_escalations.find((x) => x.id === e);
+  assert.deepStrictEqual([row.status, row.resolved_how, row.resolved_by, row.resolution_note], ["resolved", "staff", RECEPTION_A, "Called her, sorted"]);
+  assert.strictEqual(audits[0].action, "chat.handover_resolved");
+  assert.ok(!JSON.stringify(audits[0].details).includes("Called"), "no note text in the audit log");
+  assert.strictEqual((await call(ctl.resolveEscalation, staff({ params: { id: e } }))).statusCode, 409);
+  assert.strictEqual((await call(ctl.messageIn, msgIn({ customer_phone: "919000000001" }))).body.data.ai_paused, false);
+  assert.strictEqual((await call(ctl.summary, staff())).body.data.open_handovers, 0);
+});
+
+test("H19 handover list: own business only, with customer name/phone; resolved list separate", async () => {
+  const { c1 } = await twoChats();
+  await call(ctl.escalate, internal({ clinic_id: A, conversation_id: c1, type: "cant_answer", reason: "Asked about braces" }));
+  await call(ctl.escalate, internal({ clinic_id: B, conversation_id: CHAT_B, type: "complaint", reason: "B issue" }));
+  const open = await call(ctl.listEscalations, staff());
+  assert.strictEqual(open.body.data.escalations.length, 1);
+  assert.deepStrictEqual(open.body.data.escalations[0].customer, { name: "Ravi", phone: "919000000001" });
+  assert.strictEqual(open.body.data.escalations[0].type_label, "The AI couldn't answer");
+  assert.strictEqual((await call(ctl.listEscalations, staff({ query: { status: "resolved" } }))).body.data.escalations.length, 0);
+  assert.strictEqual((await call(ctl.listEscalations, staff({ query: { status: "all" } }))).statusCode, 400);
+});
+
+// ── wiring ──
+
+test("H20 routes: internal chat routes all need the internal key; app routes sit behind clinic isolation", () => {
+  const internalRouter = require("../src/routes/chatInternal");
+  const { internalAuth } = require("../src/middleware/internalAuth");
+  const paths = internalRouter.stack.map((l) => [l.route.path, l.route.stack[0].handle === internalAuth]);
+  assert.deepStrictEqual(paths, [["/message-in", true], ["/message-out", true], ["/escalate", true], ["/housekeeping", true]]);
+  const appRouter = require("../src/routes/chat");
+  const { enforceClinicIsolation } = require("../src/middleware/clinic");
+  assert.strictEqual(appRouter.stack[0].handle, enforceClinicIsolation);
+  assert.deepStrictEqual(appRouter.stack.slice(1).map((l) => `${Object.keys(l.route.methods)[0]} ${l.route.path}`),
+    ["get /summary", "get /conversations", "get /conversations/:id/messages", "get /escalations", "post /escalations/:id/resolve"]);
+  const src = require("node:fs").readFileSync(path.join(__dirname, "..", "src", "index.js"), "utf8");
+  assert.ok(src.indexOf('app.use("/api/internal/chat", internalAuth, express.json({ limit: "64kb" }))') < src.indexOf('app.use(express.json({ limit: "10kb" }))'),
+    "the larger body limit is mounted before the global 10kb parser, key checked first");
+  assert.match(src, /app\.use\("\/api\/chat", verifyToken, chatRoutes\)/);
+});
