@@ -25,7 +25,7 @@ const supabase = require("../config/supabase");
 const { sendSuccess, sendError } = require("../utils/response");
 const { createAuditLog, AUDIT_ACTIONS, getClientIp } = require("../middleware/audit");
 const {
-  SETTINGS_COLUMNS, DEFAULT_SETTINGS, isUuid, buildSettingsUpdates, toPublicSettings, settingsOptions,
+  SETTINGS_COLUMNS, ALL_SETTINGS_COLUMNS, DEFAULT_SETTINGS, isUuid, buildSettingsUpdates, toPublicSettings, settingsOptions,
   todayIn, addDays, checkClosedDate, buildBusinessContext,
 } = require("../services/businessSettingsService");
 
@@ -42,8 +42,8 @@ const fail = (res, where, error) => {
   return sendError(res, "Something went wrong. Please try again.", 500);
 };
 
-const loadSettings = async (clinicId) => {
-  const { data, error } = await supabase.from("business_settings").select(SETTINGS_COLUMNS).eq("clinic_id", clinicId).maybeSingle();
+const loadSettings = async (clinicId, columns = SETTINGS_COLUMNS) => {
+  const { data, error } = await supabase.from("business_settings").select(columns).eq("clinic_id", clinicId).maybeSingle();
   if (error) throw error;
   return data || null;
 };
@@ -53,7 +53,7 @@ const getSettings = async (req, res) => {
   const clinicId = businessId(req, res);
   if (!clinicId) return undefined;
   try {
-    const row = await loadSettings(clinicId);
+    const row = await loadSettings(clinicId, ALL_SETTINGS_COLUMNS);
     return sendSuccess(res, "Business settings", { settings: toPublicSettings(row), options: settingsOptions() });
   } catch (error) {
     return fail(res, "get", error);
@@ -75,7 +75,7 @@ const updateSettings = async (req, res) => {
     const { data, error } = await supabase
       .from("business_settings")
       .upsert(row, { onConflict: "clinic_id" })
-      .select(SETTINGS_COLUMNS)
+      .select(ALL_SETTINGS_COLUMNS)
       .single();
     if (error || !data) throw error || new Error("not saved");
 
