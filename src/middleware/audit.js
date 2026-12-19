@@ -68,7 +68,13 @@ const AUDIT_ACTIONS = {
   KNOWLEDGE_UPDATED: "knowledge.updated",
   KNOWLEDGE_DELETED: "knowledge.deleted",
   KNOWLEDGE_REPROCESSED: "knowledge.reprocessed",
+
+  
+  // AI Receptionist
+  CHAT_HANDOVER_RESOLVED: "chat.handover_resolved",
 };
+
+
 
 /**
  * createAuditLog - Saves an audit log entry to the database

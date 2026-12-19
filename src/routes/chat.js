@@ -1,0 +1,21 @@
+/**
+ * FILE: src/routes/chat.js
+ * BASE PATH: /api/chat   (login required: verifyToken runs in src/index.js)
+ * The AI Receptionist page. Every query is limited to the caller's OWN business
+ * (enforceClinicIsolation). Super admins are refused: chats are private to the business.
+ */
+
+const express = require("express");
+const router = express.Router();
+const { enforceClinicIsolation } = require("../middleware/clinic");
+const chat = require("../controllers/chatController");
+
+router.use(enforceClinicIsolation);
+
+router.get("/summary", chat.summary);                               // open handovers (menu badge)
+router.get("/conversations", chat.listConversations);               // chat list
+router.get("/conversations/:id/messages", chat.listMessages);       // one chat
+router.get("/escalations", chat.listEscalations);                   // handovers
+router.post("/escalations/:id/resolve", chat.resolveEscalation);    // staff resolve -> AI back on
+
+module.exports = router;

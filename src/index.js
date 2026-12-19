@@ -38,6 +38,8 @@ const whatsappInternalRoutes = require("./routes/whatsapp");
 const knowledgeInternalRoutes = require("./routes/knowledgeInternal");
 const knowledgeRoutes = require("./routes/knowledge");
 const reminderInternalRoutes = require("./routes/reminders");
+const chatInternalRoutes = require("./routes/chatInternal");
+const chatRoutes = require("./routes/chat");
 const { internalAuth } = require("./middleware/internalAuth");
 const { startKnowledgeWorkerIfEnabled } = require("./services/knowledgeWorker");
 
@@ -73,6 +75,9 @@ app.use(cors(corsOptions));
 // n8n's reminder jobs send a whole Sheet of booking rows, which is bigger than 10kb.
 // The key is checked FIRST, so only n8n can ever send a body this large.
 app.use("/api/internal/reminders", internalAuth, express.json({ limit: "512kb" }));
+
+// A WhatsApp message may be 4,096 characters; in Indian scripts that is up to ~12 KB. Key checked first.
+app.use("/api/internal/chat", internalAuth, express.json({ limit: "64kb" }));
 
 // Parse incoming JSON request bodies
 app.use(express.json({ limit: "10kb" })); // Limit body size to prevent abuse
@@ -112,6 +117,8 @@ app.use("/api/audit", verifyToken, auditRoutes);                // Audit logs
 app.use("/api/internal/knowledge", knowledgeInternalRoutes);    // INTERNAL: knowledge search for n8n (API-key auth inside the route)
 app.use("/api/internal/whatsapp", whatsappInternalRoutes);      // INTERNAL ROUTES (n8n only, API-key auth inside the route, NOT JWT)
 app.use("/api/internal/reminders", reminderInternalRoutes);     // INTERNAL: reminder/review/no-show plan for n8n's scheduled jobs
+app.use("/api/internal/chat", chatInternalRoutes);              // INTERNAL: WhatsApp chat log + handovers (n8n)
+app.use("/api/chat", verifyToken, chatRoutes);                  // AI Receptionist page (own business only)
 app.use("/api/knowledge", verifyToken, knowledgeRoutes);        // Knowledge base: document upload (login required, admin/super_admin only)
 
 
