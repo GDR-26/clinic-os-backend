@@ -19,6 +19,8 @@
  * ============================================================
  */
 
+const { REMINDER_COLUMNS, REMINDER_DEFAULTS, checkReminderUpdates } = require("./reminderService");
+
 // One list of business types. The type only pre-fills words; it never changes code paths.
 const BUSINESS_TYPES = {
   dental_clinic: { label: "Dental clinic", customers: "patients", customer: "patient", professional: "a dentist", place: "clinic", health: "dental" },
@@ -45,13 +47,17 @@ const SETTINGS_COLUMNS = [
   "gap_minutes", "updated_at",
 ].join(", ");
 
+// The Settings page also reads the reminder columns (Settings Batch D). Kept OUT of SETTINGS_COLUMNS
+// on purpose: WhatsApp and booking keep working even if the Batch D SQL is missing.
+const ALL_SETTINGS_COLUMNS = `${SETTINGS_COLUMNS}, ${REMINDER_COLUMNS.join(", ")}`;
+
 // What a business sees before it has saved anything (same as the database defaults).
 const DEFAULT_SETTINGS = Object.freeze({
   business_type: "other", timezone: "Asia/Kolkata", currency: "INR", reply_languages: ["en"],
   website_url: null, maps_url: null, review_url: null, booking_url: null,
   assistant_name: null, greeting: null, tone: "friendly", handover_phone: null, emergency_note: null,
   extra_rules: [], weekly_hours: {}, slot_step_minutes: 30, min_notice_minutes: 60, max_days_ahead: 30,
-  gap_minutes: 0, updated_at: null,
+  gap_minutes: 0, updated_at: null, ...REMINDER_DEFAULTS,
 });
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -221,6 +227,9 @@ const buildSettingsUpdates = (body = {}, { isSuperAdmin = false } = {}) => {
     if (has("min_notice_minutes")) take("min_notice_minutes", intIn(body.min_notice_minutes, "Minimum notice", { min: 0, max: 10080 }));
     if (has("max_days_ahead")) take("max_days_ahead", intIn(body.max_days_ahead, "How far ahead", { min: 1, max: 365 }));
     if (has("gap_minutes")) take("gap_minutes", intIn(body.gap_minutes, "Gap between appointments", { min: 0, max: 120 }));
+    const reminders = checkReminderUpdates(body);
+    if (reminders.error) return { error: reminders.error, status: 400 };
+    Object.assign(u, reminders.updates);    
   } catch (err) {
     return { error: err.message, status: err.status || 400 };
   }
@@ -384,6 +393,7 @@ module.exports = {
   LANGUAGES,
   DAYS,
   SETTINGS_COLUMNS,
+  ALL_SETTINGS_COLUMNS,
   DEFAULT_SETTINGS,
   isUuid,
   isValidTimezone,
