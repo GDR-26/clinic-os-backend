@@ -62,13 +62,32 @@ const db = {
     const filters = [];
     let cols = null; // like Supabase: only the selected columns come back
     const pick = (r) => (cols ? Object.fromEntries(cols.map((c) => [c, r[c]])) : { ...r });
-    const rows = () => (db.tables[table] || []).filter((r) => filters.every(([k, c, v]) => (k === "eq" ? r[c] === v : r[c] >= v)));
+    const test1 = ([k, c, v], r) => (k === "eq" ? r[c] === v : k === "neq" ? r[c] !== v : k === "in" ? v.includes(r[c])
+      : k === "lt" ? r[c] < v : k === "gt" ? r[c] > v : r[c] >= v);
+    const rows = () => (db.tables[table] || []).filter((r) => filters.every((f) => test1(f, r)));
+    let patch = null;
     const chain = {
       select(c) { cols = c ? c.split(",").map((x) => x.trim()) : null; return chain; },
       eq(c, v) { filters.push(["eq", c, v]); return chain; },
+      neq(c, v) { filters.push(["neq", c, v]); return chain; },
+      in(c, v) { filters.push(["in", c, v]); return chain; },
       gte(c, v) { filters.push(["gte", c, v]); return chain; },
+      lt(c, v) { filters.push(["lt", c, v]); return chain; },
+      gt(c, v) { filters.push(["gt", c, v]); return chain; },
+      order() { return chain; },
+      limit() { return chain; },
+      // Multi-staff Part 2: the booking record (no overlap rule here: see test/appointments.test.js)
+      insert(row) {
+        const saved = { id: `row-${(db.tables[table] || []).length + 1}`, ...row };
+        (db.tables[table] = db.tables[table] || []).push(saved);
+        return { select: () => ({ single: async () => ({ data: saved, error: null }) }) };
+      },
+      update(p) { patch = p; return chain; },
       async maybeSingle() { const r = rows(); return { data: r[0] ? pick(r[0]) : null, error: null }; },
-      then(resolve) { resolve({ data: rows().map(pick), error: null }); },
+      then(resolve) {
+        if (patch) { const hit = rows(); hit.forEach((r) => Object.assign(r, patch)); resolve({ data: hit, error: null }); return; }
+        resolve({ data: rows().map(pick), error: null });
+      },
     };
     return chain;
   },

@@ -72,6 +72,15 @@ const db = {
           : { data: null, error: { code: "PGRST116" } };
       },
       gte() { return chain; },
+      // Multi-staff Part 2 reads (team, services, booking record): all empty here = shared lane, as before.
+      neq() { return chain; },
+      in() { return chain; },
+      lt() { return chain; },
+      gt() { return chain; },
+      order() { return chain; },
+      limit() { return chain; },
+      update() { return chain; },
+      delete() { return chain; },
       async maybeSingle() {
         // Settings Batch C: every route that offers or accepts a time reads the business's settings.
         if (table === "business_settings") return { data: db.settings, error: null };
@@ -79,9 +88,13 @@ const db = {
         return { data: status ? { id: q.filters.id, status } : null, error: null };
       },
       then(resolve) { resolve({ data: [], error: null }); },      
-      async insert(row) {
+      insert(row) {
         if (table === "audit_logs") db.audit.push(row);
-        return { data: null, error: null };
+        const saved = { id: "00000000-0000-4000-8000-00000000000a", ...row };
+        return {
+          select: () => ({ single: async () => ({ data: saved, error: null }) }),
+          then(resolve) { resolve({ data: null, error: null }); },
+        };
       },
     };
     return chain;
@@ -237,8 +250,11 @@ test("public /book sends clinic_id = N8N_CLINIC_ID, ignores browser clinic_id, k
   assert.equal(r.status, 201);
   assert.equal(n8nCalls.length, 1);
   assert.equal(n8nCalls[0].path, "form-book");
+  // Multi-staff Part 2 adds the real end time, the person (none here = shared lane) and the record id.
   assert.deepEqual(n8nCalls[0].body, {
     name: "Test", phone: "9876543210", booking_time: `${D1}T10:00:00+05:30`, service: "Cleaning", mail: "t@example.test", clinic_id: SMILE,
+    end_time: new Date(Date.parse(`${D1}T10:30:00+05:30`)).toISOString(), duration_minutes: 30, staff_name: "", calendar_id: "",
+    appointment_id: "00000000-0000-4000-8000-00000000000a",
   });
   assert.equal(db.audit[0].clinic_id, SMILE);
 });

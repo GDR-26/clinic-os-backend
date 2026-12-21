@@ -11,6 +11,8 @@ const { createAuditLog, AUDIT_ACTIONS, getClientIp } = require("../middleware/au
 const supabase = require("../config/supabase");
 const { SETTINGS_COLUMNS, todayIn } = require("../services/businessSettingsService");
 const bookingRules = require("../services/bookingRulesService");
+// Multi-staff Part 2: the booking record (Supabase first, then n8n). See src/services/appointmentService.js.
+const { getAppointmentService } = require("../services/appointmentService");
 
 /**
  * clinicForRequest - The ONLY place a controller gets a clinic ID from.
@@ -44,16 +46,22 @@ const loadBookingRules = async (clinicId) => {
 const noticeFor = (req) => (req.user ? 0 : undefined);
 
 /**
- * refuseBadTime - the booking/reschedule time must be one the slot list could offer.
- * Returns false when the time is fine; otherwise sends the error and returns true.
+ * rulesForTime - the booking/reschedule time must be one the business's slot grid could offer.
+ * Returns the business rules when the time is fine; otherwise sends the error and returns null.
  */
-const refuseBadTime = async (req, res, value) => {
+const rulesForTime = async (req, res, value) => {
   const rules = await loadBookingRules(clinicForRequest(req));
-  if (!rules) { sendError(res, bookingRules.MESSAGES.not_set_up, 503); return true; }
+  if (!rules) { sendError(res, bookingRules.MESSAGES.not_set_up, 503); return null; }
   const check = bookingRules.checkBookingTime({ value, ...rules, notice: noticeFor(req) });
-  if (!check.ok) { sendError(res, check.error, 400); return true; }
-  return false;
+  if (!check.ok) { sendError(res, check.error, 400); return null; }
+  return rules;
 };
+
+// Outcome unknown or a change already waiting: 202 with a status the forms show as a message (not success).
+const sendWaiting = (res, out) => sendSuccess(res, out.message, { status: out.kind === "in_progress" ? "in_progress" : "confirming", message: out.message }, 202);
+
+/** Optional ?service= on the slot list: a short plain name, else ignored. */
+const serviceParam = (v) => (typeof v === "string" && v.trim().length <= 120 ? v.trim() : "");
 
 /**
  * getSlots - GET /api/proxy/slots?date=YYYY-MM-DD
@@ -73,7 +81,11 @@ const getSlots = async (req, res) => {
     const rules = clinicId ? await loadBookingRules(clinicId) : null;
     if (!rules) return sendError(res, bookingRules.MESSAGES.not_set_up, 503);
 
-    const day = bookingRules.daySlots({ date, ...rules, notice: noticeFor(req) });
+    // Multi-staff Part 2: the grid is kept only where a person (or the shared lane) can fit the whole service.
+    const a = await getAppointmentService().availability({
+      clinicId, date, booking: rules, serviceName: serviceParam(req.query.service), notice: noticeFor(req),
+    });
+    const { day } = a;
     if (day.reason) {
       return sendSuccess(res, "Slots retrieved", {
         date, available: [], total: 0, closed: day.reason !== "too_soon",
@@ -81,10 +93,18 @@ const getSlots = async (req, res) => {
       });
     }
 
+    if (a.nobody || !a.slots.length) {
+      return sendSuccess(res, "Slots retrieved", {
+        date, available: [], total: 0, closed: false,
+        message: a.nobody ? "Nobody is taking bookings for this service on this day." : "No free times left on this day.",
+      });
+    }
+
     const result = await n8nService.getAvailableSlots(date, clinicId, {
       hours: day.ranges.join(","), step: day.step, tz_offset: day.offset,
     });
-    const available = bookingRules.keepOffered(result && result.available, day);
+    // n8n still removes times taken in Google Calendar (manual events, older bookings).
+    const available = bookingRules.keepOffered(result && result.available, { ...day, slots: a.slots });
     sendSuccess(res, "Slots retrieved", { date, available, total: available.length });
   } catch (error) {
     sendServerError(res, error);
@@ -124,11 +144,17 @@ const bookAppointment = async (req, res) => {
     const phoneCheck = validatePhone(phone);
     if (!phoneCheck.valid) return sendError(res, phoneCheck.message);
 
-    if (await refuseBadTime(req, res, booking_time)) return undefined;    
+    const rules = await rulesForTime(req, res, booking_time);
+    if (!rules) return undefined;
 
-    const result = await n8nService.bookAppointment({
-      name, phone, booking_time, service, mail: mail || "",
-    }, clinicForRequest(req));
+    const out = await getAppointmentService().book({
+      clinicId: clinicForRequest(req), booking: rules, notice: noticeFor(req),
+      fields: { name, phone, booking_time, service, mail: mail || "" },
+      source: req.user ? "staff" : "form", userId: req.user ? req.user.id : null,
+    });
+    if (out.kind === "confirming") return sendWaiting(res, out);
+    if (out.kind !== "booked") return sendError(res, out.message, 409);
+    const { result } = out;
 
     // Log booking
     await createAuditLog({
@@ -244,11 +270,17 @@ const rescheduleAppointment = async (req, res) => {
     const requiredCheck = validateRequired(req.body, ["bookingId", "eventId", "new_booking_time"]);
     if (!requiredCheck.valid) return sendError(res, requiredCheck.message);
 
-    if (await refuseBadTime(req, res, new_booking_time)) return undefined;    
+    const rules = await rulesForTime(req, res, new_booking_time);
+    if (!rules) return undefined;
 
-    const result = await n8nService.rescheduleAppointment({
-      bookingId, eventId, new_booking_time, phone, email: email || "",
-    }, clinicForRequest(req));
+    const out = await getAppointmentService().reschedule({
+      clinicId: clinicForRequest(req), booking: rules, notice: noticeFor(req),
+      bookingCode: bookingId, newTime: new_booking_time,
+      n8nPayload: { bookingId, eventId, new_booking_time, phone, email: email || "" },
+    });
+    if (out.kind === "confirming" || out.kind === "in_progress") return sendWaiting(res, out);
+    if (out.kind === "taken" || out.kind === "overlap_self") return sendError(res, out.message, 409);
+    const { result } = out;
 
     await createAuditLog({
       action: AUDIT_ACTIONS.APPOINTMENT_RESCHEDULED,
@@ -293,16 +325,22 @@ const cancelAppointment = async (req, res) => {
     const requiredCheck = validateRequired(req.body, ["bookingId", "eventId"]);
     if (!requiredCheck.valid) return sendError(res, requiredCheck.message);
 
-    const result = await n8nService.cancelAppointment({
-      bookingId,
-      eventId,
-      name: name || "",
-      email: email || "",
-      service: service || "",
-      date: date || "",
-      time: time || "",
-      phone: phone || "",
-    }, clinicForRequest(req));
+    const out = await getAppointmentService().cancel({
+      clinicId: clinicForRequest(req),
+      bookingCode: bookingId,
+      n8nPayload: {
+        bookingId,
+        eventId,
+        name: name || "",
+        email: email || "",
+        service: service || "",
+        date: date || "",
+        time: time || "",
+        phone: phone || "",
+      },
+    });
+    if (out.kind === "confirming" || out.kind === "in_progress") return sendWaiting(res, out);
+    const { result } = out;
 
     // Log cancellation in audit table
     await createAuditLog({
@@ -347,6 +385,13 @@ const markAttendance = async (req, res) => {
       {},
       clinicForRequest(req)
     );
+
+    // The booking record follows. A failure here must not hide that n8n already marked it.
+    try {
+      await getAppointmentService().markAttendance({ clinicId: clinicForRequest(req), bookingCode: bookingId, action });
+    } catch (e) {
+      console.error("attendance: record update failed", (e && e.code) || "unknown");
+    }
 
     // Log the action
     await createAuditLog({
