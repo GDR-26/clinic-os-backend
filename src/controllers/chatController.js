@@ -32,7 +32,7 @@ const { sendSuccess, sendError } = require("../utils/response");
 const { createAuditLog, AUDIT_ACTIONS, getClientIp } = require("../middleware/audit");
 const { sendEmail, escapeHtml } = require("../services/emailService");
 const {
-  isUuid, checkIncoming, checkOutgoing, checkEscalation, handoverReply, reminderDue,
+  isUuid, checkIncoming, checkOutgoing, checkEscalation, handoverReply, reminderDue, waitingReply, waitingReplyDue, wroteAgainDue,
   ESCALATION_TYPES, MAX_ALERTS, displayPhone,
 } = require("../services/chatService");
 
@@ -93,7 +93,8 @@ const messageIn = async (req, res) => {
     if (msgError && !duplicate) throw msgError;
 
     const aiPaused = await isPaused(clinic.id, conv.id);
-    return sendSuccess(res, "Message saved", { conversation_id: conv.id, duplicate, ai_paused: aiPaused });
+    const waitingText = aiPaused && !duplicate ? await whileWaiting(clinic, conv.id) : null;
+    return sendSuccess(res, "Message saved", { conversation_id: conv.id, duplicate, ai_paused: aiPaused, waiting_reply: waitingText });
   } catch (error) {
     return fail(res, "message-in", error);
   }
@@ -106,6 +107,64 @@ const ownChat = async (res, clinicId, conversationId, columns = "id") => {
   if (error) throw error;
   if (!data) { sendError(res, "Chat not found.", 404); return null; }
   return data;
+};
+
+/** Handover phone (Settings, else the business phone) and emergency note, for the fixed customer texts. */
+const replyContacts = async (clinicId) => {
+  const { data: settings, error } = await supabase.from("business_settings")
+    .select("handover_phone, emergency_note").eq("clinic_id", clinicId).maybeSingle();
+  if (error) throw error;
+  const { data: clinicRow } = await supabase.from("clinics").select("phone").eq("id", clinicId).maybeSingle();
+  return {
+    handoverPhone: (settings && settings.handover_phone) || (clinicRow && clinicRow.phone) || null,
+    emergencyNote: (settings && settings.emergency_note) || null,
+  };
+};
+
+/**
+ * The customer wrote while their chat is paused. Returns the fixed "your chat is paused" text when one
+ * is due (it is saved in the chat as a system message), else null. Emails the admins "wrote again" at
+ * most once an hour. Never throws: the pause itself must keep working even if this part fails.
+ */
+const whileWaiting = async (clinic, conversationId) => {
+  try {
+    const { data: rows, error } = await supabase.from("chat_escalations")
+      .select("id, conversation_id, type, reason, status, created_at, auto_resume_at, last_alert_at, alert_count")
+      .eq("clinic_id", clinic.id).eq("conversation_id", conversationId).eq("status", "open")
+      .order("created_at", { ascending: false }).limit(1);
+    if (error) throw error;
+    const esc = rows && rows[0];
+    if (!esc) return null;
+    const now = new Date();
+
+    // Staff email: claim the hourly slot first, so two messages at the same moment send one email.
+    if (wroteAgainDue(esc, now)) {
+      let claim = supabase.from("chat_escalations").update({ last_alert_at: now.toISOString() })
+        .eq("id", esc.id).eq("clinic_id", clinic.id).eq("status", "open");
+      claim = esc.last_alert_at ? claim.eq("last_alert_at", esc.last_alert_at) : claim.is("last_alert_at", null);
+      const { data: claimed, error: claimError } = await claim.select("id");
+      if (!claimError && claimed && claimed.length === 1) {
+        await sendAlert({ clinicId: clinic.id, businessName: clinic.name, esc, reminder: false, wroteAgain: true });
+      }
+    }
+
+    // Customer text: at most once per 3 hours.
+    const { data: last, error: lastError } = await supabase.from("chat_messages")
+      .select("created_at").eq("clinic_id", clinic.id).eq("conversation_id", conversationId)
+      .eq("direction", "out").eq("sender", "system")
+      .order("created_at", { ascending: false }).limit(1);
+    if (lastError) throw lastError;
+    if (!waitingReplyDue(esc, last && last[0] ? last[0].created_at : null, now)) return null;
+    const text = waitingReply(await replyContacts(clinic.id));
+    const { error: saveError } = await supabase.from("chat_messages").insert({
+      clinic_id: clinic.id, conversation_id: conversationId, direction: "out", sender: "system", body: text,
+    });
+    if (saveError) throw saveError; // not saved = could repeat every message; send nothing instead
+    return text;
+  } catch (error) {
+    console.error("chat while-waiting:", (error && (error.code || error.name)) || "unknown");
+    return null;
+  }
 };
 
 /** POST /api/internal/chat/message-out { clinic_id, conversation_id, body, sender? (ai|system) } */
@@ -140,15 +199,16 @@ const adminEmails = async (clinicId) => {
 };
 
 /** The staff email. Everything from the database or the AI is escaped. No chat text is included. */
-const alertEmail = ({ businessName, esc, chat, reminder }) => {
+const alertEmail = ({ businessName, esc, chat, reminder, wroteAgain = false }) => {
   const label = ESCALATION_TYPES[esc.type] || "Handover";
   const who = chat ? [chat.customer_name, displayPhone(chat.customer_phone)].filter(Boolean).join(", ") : "a customer";
   const since = new Date(esc.created_at).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "medium", timeStyle: "short" });
-  const subject = `${reminder ? "Reminder: " : ""}${label} from WhatsApp - ${businessName}`.replace(/[\r\n]+/g, " ").slice(0, 150);
+  const prefix = wroteAgain ? "Customer wrote again: " : reminder ? "Reminder: " : "";
+  const subject = `${prefix}${label} from WhatsApp - ${businessName}`.replace(/[\r\n]+/g, " ").slice(0, 150);
   const html = `
     <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
-      <h2 style="color: #1a1a2e;">${reminder ? "Still waiting: " : ""}${escapeHtml(label)}</h2>
-      <p>A WhatsApp customer of <strong>${escapeHtml(businessName)}</strong> needs a person.</p>
+      <h2 style="color: #1a1a2e;">${wroteAgain ? "Wrote again while waiting: " : reminder ? "Still waiting: " : ""}${escapeHtml(label)}</h2>
+      <p>A WhatsApp customer of <strong>${escapeHtml(businessName)}</strong> needs a person.${wroteAgain ? " They sent a new message while waiting. Read it in the app." : ""}</p>
       <p><strong>Customer:</strong> ${escapeHtml(who)}<br>
          <strong>Reason (written by the AI):</strong> ${escapeHtml(esc.reason)}<br>
          <strong>Since:</strong> ${escapeHtml(since)} (IST)</p>
@@ -156,16 +216,16 @@ const alertEmail = ({ businessName, esc, chat, reminder }) => {
       <p>Open the Replyo app, go to <strong>AI Receptionist</strong>, contact the customer, then press <strong>Resolve</strong>.</p>
     </div>`;
   return { subject, html };
-};
+}; 
 
 /** Email the admins and record it on the handover. Never throws: a failed email must not break the handover. */
-const sendAlert = async ({ clinicId, businessName, esc, reminder }) => {
+const sendAlert = async ({ clinicId, businessName, esc, reminder, wroteAgain = false }) => {
   try {
     const to = await adminEmails(clinicId);
     if (to.length === 0) return false;
     const { data: chat } = await supabase.from("chat_conversations")
       .select("customer_name, customer_phone").eq("id", esc.conversation_id).eq("clinic_id", clinicId).maybeSingle();
-    const { subject, html } = alertEmail({ businessName, esc, chat, reminder });
+    const { subject, html } = alertEmail({ businessName, esc, chat, reminder, wroteAgain });
     // One email per admin (the n8n email workflow sends to a single address).
     let delivered = 0;
     for (const address of to) {
@@ -202,14 +262,7 @@ const escalate = async (req, res) => {
     if (error && error.code === "P0002") return sendError(res, "Chat not found.", 404);
     if (error || !data || !["created", "already_open"].includes(data.status)) throw error || new Error("bad result");
 
-    const { data: settings, error: sError } = await supabase.from("business_settings")
-      .select("handover_phone, emergency_note").eq("clinic_id", clinic.id).maybeSingle();
-    if (sError) throw sError;
-    const { data: clinicRow } = await supabase.from("clinics").select("phone").eq("id", clinic.id).maybeSingle();
-    const reply = handoverReply(data.status === "created" ? value.type : data.type, {
-      handoverPhone: (settings && settings.handover_phone) || (clinicRow && clinicRow.phone) || null,
-      emergencyNote: settings && settings.emergency_note,
-    });
+    const reply = handoverReply(data.status === "created" ? value.type : data.type, await replyContacts(clinic.id));
 
     let alertSent = false;
     if (data.status === "created") {
