@@ -11,6 +11,7 @@ const clinicController = require("../controllers/clinicController");
 const businessSettingsController = require("../controllers/businessSettingsController");
 const catalogController = require("../controllers/catalogController");
 const teamController = require("../controllers/teamController");
+const bookingCheckController = require("../controllers/bookingCheckController");
 
 router.use(enforceClinicIsolation);
 
@@ -42,5 +43,10 @@ router.put("/team/:id", requireAdmin, teamController.updateMember);
 router.delete("/team/:id", requireAdmin, teamController.deleteMember);
 router.post("/team/:id/time-off", requireAdmin, teamController.addTimeOff);
 router.delete("/team/:id/time-off/:offId", requireAdmin, teamController.deleteTimeOff);
+
+// Bookings to check (multi-staff Part 2): bookings whose n8n outcome was unknown. Admins only:
+// only an admin's answer can free a time whose outcome was uncertain.
+router.get("/bookings-to-check", requireAdmin, bookingCheckController.listToCheck);
+router.post("/bookings-to-check/:id/resolve", requireAdmin, bookingCheckController.resolve);
 
 module.exports = router;

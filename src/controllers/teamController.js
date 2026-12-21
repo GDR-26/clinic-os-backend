@@ -25,6 +25,7 @@ const supabase = require("../config/supabase");
 const { sendSuccess, sendError } = require("../utils/response");
 const { createAuditLog, AUDIT_ACTIONS, getClientIp } = require("../middleware/audit");
 const { isUuid, todayIn, isValidTimezone } = require("../services/businessSettingsService");
+const { getAppointmentService } = require("../services/appointmentService");
 const {
   MAX_MEMBERS, MAX_TIME_OFF, MEMBER_COLUMNS, staffLabel, checkMember, checkTimeOff, overlaps, toPublicMember,
 } = require("../services/teamService");
@@ -244,6 +245,10 @@ const deleteMember = async (req, res) => {
   try {
     const member = await findOwn(clinicId, req.params.id);
     if (!member) return sendError(res, "Team member not found.", 404);
+    // Multi-staff Part 2: their upcoming bookings would lose their person. Move or cancel them first.
+    if (await getAppointmentService().upcomingForMember(clinicId, member.id)) {
+      return sendError(res, "This person has upcoming bookings. Move or cancel them first, or switch off \"Takes bookings\".", 409);
+    }
     const { error } = await supabase.from("team_members").delete().eq("id", member.id).eq("clinic_id", clinicId);
     if (error) throw error;
     await audit(req, clinicId, { removed_member: member.id });

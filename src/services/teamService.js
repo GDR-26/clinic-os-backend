@@ -37,7 +37,10 @@ const STAFF_LABELS = {
 };
 const staffLabel = (businessType) => STAFF_LABELS[businessType] || STAFF_LABELS.other;
 
-const MEMBER_COLUMNS = "id, display_name, title, bookable, user_id, weekly_hours, all_services, sort_order, created_at, updated_at";
+const MEMBER_COLUMNS = "id, display_name, title, bookable, user_id, weekly_hours, all_services, sort_order, calendar_id, created_at, updated_at";
+
+// Google Calendar id: an address like name@gmail.com or abc123@group.calendar.google.com (same rule as the database).
+const CALENDAR_RE = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$/;
 
 /** List of service ids: unique, valid ids only. */
 const cleanServiceIds = (raw) => {
@@ -90,6 +93,15 @@ const checkMember = (body, existing = null) => {
       row.weekly_hours = h.value;
     }
   }
+  if (has("calendar_id")) {
+    const v = body.calendar_id === null ? "" : body.calendar_id;
+    if (typeof v !== "string") return { error: "Calendar must be a calendar address." };
+    const c = v.trim();
+    if (c && (c.length < 3 || c.length > 200 || !CALENDAR_RE.test(c))) {
+      return { error: "Calendar must look like name@gmail.com or ...@group.calendar.google.com." };
+    }
+    row.calendar_id = c || null;
+  }
   if (has("sort_order")) {
     if (!Number.isInteger(body.sort_order) || body.sort_order < 0 || body.sort_order > 999) return { error: "Order must be a whole number from 0 to 999." };
     row.sort_order = body.sort_order;
@@ -140,6 +152,7 @@ const toPublicMember = (m, { serviceIds = [], timeOff = [], login } = {}) => ({
   all_services: m.all_services !== false,
   service_ids: m.all_services === false ? serviceIds : [],
   sort_order: Number.isInteger(m.sort_order) ? m.sort_order : 0,
+  calendar_id: m.calendar_id || null,
   time_off: timeOff.map((t) => ({ id: t.id, starts_on: t.starts_on, ends_on: t.ends_on, reason: t.reason || null })),
   ...(login !== undefined ? { login } : {}),
 });

@@ -58,7 +58,19 @@ const CLINIC_KEYS = ["clinic_id", "clinicId"];
  * @throws {N8nClinicContextError} if clinicId is missing or invalid
  *                                 (nothing is sent to n8n)
  */
-const callN8n = async (path, method = "POST", body = null, queryParams = {}, clinicId) => {
+// Booking, reschedule and cancel stop waiting after this long. The outcome is then UNKNOWN (n8n may
+// still finish): callers keep the time held and the booking checker settles it later.
+const BOOKING_TIMEOUT_MS = 30000;
+
+/** Thrown when n8n did not answer in time. The work may or may not have been done. */
+class N8nTimeoutError extends Error {
+  constructor(path) {
+    super(`n8n did not answer in time (${path})`);
+    this.name = "N8nTimeoutError";
+  }
+}
+
+const callN8n = async (path, method = "POST", body = null, queryParams = {}, clinicId, { timeoutMs } = {}) => {
   // Fail closed BEFORE contacting n8n
   const trustedClinicId = normalizeClinicId(clinicId);
   if (!trustedClinicId) {
@@ -96,7 +108,21 @@ const callN8n = async (path, method = "POST", body = null, queryParams = {}, cli
     options.body = JSON.stringify(cleanBody);
   }
 
-  const response = await fetch(url.toString(), options);
+  let timer = null;
+  if (Number.isInteger(timeoutMs) && timeoutMs > 0) {
+    const controller = new AbortController();
+    options.signal = controller.signal;
+    timer = setTimeout(() => controller.abort(), timeoutMs);
+  }
+  let response;
+  try {
+    response = await fetch(url.toString(), options);
+  } catch (error) {
+    if (error && error.name === "AbortError") throw new N8nTimeoutError(path);
+    throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 
   if (!response.ok) {
     const errorText = await response.text();
@@ -120,7 +146,7 @@ const getAvailableSlots = async (date, clinicId, grid = {}) => {
  * bookAppointment - Creates a new appointment
  */
 const bookAppointment = async (bookingData, clinicId) => {
-  return callN8n("form-book", "POST", bookingData, {}, clinicId);
+  return callN8n("form-book", "POST", bookingData, {}, clinicId, { timeoutMs: BOOKING_TIMEOUT_MS });
 };
 
 /**
@@ -134,7 +160,7 @@ const findAppointment = async (bookingId, phone, clinicId) => {
  * rescheduleAppointment - Reschedules an appointment
  */
 const rescheduleAppointment = async (rescheduleData, clinicId) => {
-  return callN8n("form-reschedule", "POST", rescheduleData, {}, clinicId);
+  return callN8n("form-reschedule", "POST", rescheduleData, {}, clinicId, { timeoutMs: BOOKING_TIMEOUT_MS });
 };
 
 /**
@@ -142,7 +168,7 @@ const rescheduleAppointment = async (rescheduleData, clinicId) => {
  * Calls Cancel Appointment Engine WF in n8n
  */
 const cancelAppointment = async (cancelData, clinicId) => {
-  return callN8n("form-cancel", "POST", cancelData, {}, clinicId);
+  return callN8n("form-cancel", "POST", cancelData, {}, clinicId, { timeoutMs: BOOKING_TIMEOUT_MS });
 };
 
 module.exports = {
@@ -153,4 +179,6 @@ module.exports = {
   rescheduleAppointment,
   cancelAppointment,
   N8nClinicContextError,
+  N8nTimeoutError,
+  BOOKING_TIMEOUT_MS,
 };

@@ -38,6 +38,7 @@ let seq = 0;
 const uid = () => `f0000000-0000-4000-8000-${String(++seq).padStart(12, "0")}`;
 
 const seed = () => ({
+  appointments: [], // multi-staff Part 2: the booking record (T12 adds an upcoming booking)
   business_settings: [
     { clinic_id: A, business_type: "dental_clinic", timezone: "Asia/Kolkata" },
     { clinic_id: B, business_type: "salon_spa", timezone: "Asia/Kolkata" },
@@ -75,7 +76,8 @@ const db = {
     const q = { table, op: "select", filters: [], payload: null };
     const same = (a, b) => (typeof a === "string" && typeof b === "string" ? a.toLowerCase() === b.toLowerCase() : a === b);
     const matches = () => (db.tables[table] || []).filter((row) => q.filters.every(([kind, c, v]) =>
-      kind === "eq" ? same(row[c], v) : kind === "gte" ? row[c] >= v : row[c] <= v));
+      kind === "eq" ? same(row[c], v) : kind === "gte" ? row[c] >= v : kind === "in" ? v.includes(row[c])
+        : kind === "gt" ? row[c] > v : row[c] <= v));
     const pick = (row) => {
       if (!row || !q.columns) return row ? { ...row } : row;
       const out = {};
@@ -118,6 +120,8 @@ const db = {
       select(cols) { q.columns = cols; return chain; },
       eq(c, v) { q.filters.push(["eq", c, v]); return chain; },
       gte(c, v) { q.filters.push(["gte", c, v]); return chain; },
+      in(c, v) { q.filters.push(["in", c, v]); return chain; },
+      gt(c, v) { q.filters.push(["gt", c, v]); return chain; },
       order(c) { q.order = c; return chain; },
       limit(n) { q.limit = n; return chain; },
       update(p) { q.op = "update"; q.payload = p; return chain; },
@@ -333,4 +337,34 @@ test("T11 routes: viewing for any staff, every change needs admin, all behind cl
     if (l.route.methods.get) assert.ok(!handles.includes(requireAdmin));
     else assert.ok(handles.includes(requireAdmin), `${l.route.path} needs admin`);
   }
+});
+
+test("T12 delete refused while the person has an upcoming booking (own business only); a past one does not block", async () => {
+  const soon = new Date(Date.now() + 86400000).toISOString();
+  const later = new Date(Date.now() + 86400000 + 1800000).toISOString();
+  const past = new Date(Date.now() - 86400000).toISOString();
+  db.tables.appointments.push({ id: "ap0", clinic_id: A, lane: RAO, status: "booked", starts_at: past, ends_at: past });
+  db.tables.appointments.push({ id: "ap1", clinic_id: A, lane: RAO, status: "booked", starts_at: soon, ends_at: later });
+  let d = await call(ctl.deleteMember, req({ params: { id: RAO } }));
+  assert.strictEqual(d.statusCode, 409);
+  assert.match(d.body.message, /upcoming bookings/);
+  assert.ok(member(RAO));
+  // A cancelled upcoming booking doesn't block; neither does another business's row with the same lane id.
+  db.tables.appointments[1].status = "cancelled";
+  db.tables.appointments.push({ id: "ap2", clinic_id: B, lane: RAO, status: "booked", starts_at: soon, ends_at: later });
+  d = await call(ctl.deleteMember, req({ params: { id: RAO } }));
+  assert.strictEqual(d.statusCode, 200);
+});
+
+test("T13 calendar address: saved when valid, cleared with empty, refused when odd", async () => {
+  let u = await call(ctl.updateMember, req({ params: { id: RAO }, body: { calendar_id: "abc123@group.calendar.google.com" } }));
+  assert.strictEqual(u.statusCode, 200);
+  assert.strictEqual(member(RAO).calendar_id, "abc123@group.calendar.google.com");
+  u = await call(ctl.updateMember, req({ params: { id: RAO }, body: { calendar_id: "not a calendar" } }));
+  assert.strictEqual(u.statusCode, 400);
+  assert.strictEqual(svc.checkMember({ calendar_id: "x@y" }, {}).row.calendar_id, "x@y");
+  assert.ok(svc.checkMember({ calendar_id: 5 }, {}).error);
+  u = await call(ctl.updateMember, req({ params: { id: RAO }, body: { calendar_id: "" } }));
+  assert.strictEqual(u.statusCode, 200);
+  assert.strictEqual(member(RAO).calendar_id, null);
 });

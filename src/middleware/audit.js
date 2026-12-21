@@ -45,6 +45,7 @@ const AUDIT_ACTIONS = {
   APPOINTMENT_CANCELLED: "appointment.cancelled",
   ATTENDANCE_MARKED: "appointment.attendance_marked",
   NO_SHOW_MARKED: "appointment.no_show_marked",
+  APPOINTMENT_CHECK_RESOLVED: "appointment.check_resolved", // an admin settled a booking whose outcome was unknown
 
   // User management
   USER_CREATED: "user.created",

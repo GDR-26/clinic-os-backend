@@ -42,6 +42,7 @@ const chatInternalRoutes = require("./routes/chatInternal");
 const chatRoutes = require("./routes/chat");
 const { internalAuth } = require("./middleware/internalAuth");
 const { startKnowledgeWorkerIfEnabled } = require("./services/knowledgeWorker");
+const { startBookingCheckerIfEnabled } = require("./services/appointmentService");
 
 // Import auth middleware — protects routes that need login
 const { verifyToken } = require("./middleware/auth");
@@ -175,6 +176,10 @@ if (knowledgeWorker) {
   process.once("SIGTERM", () => shutdown("SIGTERM"));
   process.once("SIGINT", () => shutdown("SIGINT"));
 }
+
+// Booking checker (multi-staff Part 2): every 5 minutes it settles bookings whose n8n outcome was
+// unknown, from evidence only (never frees a time on a guess). On unless RUN_BOOKING_CHECKER=false.
+startBookingCheckerIfEnabled();
 
 
 module.exports = app;
