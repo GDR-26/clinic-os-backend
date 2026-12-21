@@ -10,6 +10,7 @@ const { requireAdmin } = require("../middleware/role");
 const clinicController = require("../controllers/clinicController");
 const businessSettingsController = require("../controllers/businessSettingsController");
 const catalogController = require("../controllers/catalogController");
+const teamController = require("../controllers/teamController");
 
 router.use(enforceClinicIsolation);
 
@@ -33,5 +34,13 @@ router.get("/services", catalogController.listServices);
 router.post("/services", requireAdmin, catalogController.addService);
 router.put("/services/:id", requireAdmin, catalogController.updateService);
 router.delete("/services/:id", requireAdmin, catalogController.deleteService);
+
+// Team members (multi-staff Part 1): who takes bookings, their hours, days off and services
+router.get("/team", teamController.listTeam);
+router.post("/team", requireAdmin, teamController.addMember);
+router.put("/team/:id", requireAdmin, teamController.updateMember);
+router.delete("/team/:id", requireAdmin, teamController.deleteMember);
+router.post("/team/:id/time-off", requireAdmin, teamController.addTimeOff);
+router.delete("/team/:id/time-off/:offId", requireAdmin, teamController.deleteTimeOff);
 
 module.exports = router;
