@@ -98,6 +98,7 @@ const db = {
       if (kind === "eq") return typeof x === "string" && typeof v === "string" ? x.toLowerCase() === v.toLowerCase() : x === v;
       if (kind === "in") return v.includes(x);
       if (kind === "lt") return x < v;
+      if (kind === "is") return v === null ? x === null || x === undefined : x === v;
       if (kind === "like") return typeof x === "string" && x.includes(v.replace(/%/g, ""));
       if (kind === "ilike") return typeof x === "string" && x.toLowerCase().includes(v.replace(/%/g, "").toLowerCase());
       return false;
@@ -139,6 +140,7 @@ const db = {
       eq(c, v) { q.filters.push(["eq", c, v]); return chain; },
       in(c, v) { q.filters.push(["in", c, v]); return chain; },
       lt(c, v) { q.filters.push(["lt", c, v]); return chain; },
+      is(c, v) { q.filters.push(["is", c, v]); return chain; },  
       like(c, v) { q.filters.push(["like", c, v]); return chain; },
       ilike(c, v) { q.filters.push(["ilike", c, v]); return chain; },
       order(c, o = {}) { q.order = c; q.asc = o.ascending !== false; return chain; },
@@ -477,4 +479,140 @@ test("H20 routes: internal chat routes all need the internal key; app routes sit
   assert.ok(src.indexOf('app.use("/api/internal/chat", internalAuth, express.json({ limit: "64kb" }))') < src.indexOf('app.use(express.json({ limit: "10kb" }))'),
     "the larger body limit is mounted before the global 10kb parser, key checked first");
   assert.match(src, /app\.use\("\/api\/chat", verifyToken, chatRoutes\)/);
+});
+
+// ── a customer writes again while waiting (paused chat) ──
+
+const openHandover = async (type = "complaint") => {
+  const r1 = await call(ctl.messageIn, msgIn({ body: "The bill is wrong" }));
+  const conv = r1.body.data.conversation_id;
+  const esc = await call(ctl.escalate, internal({ clinic_id: A, conversation_id: conv, type, reason: "Unhappy with the bill" }));
+  assert.strictEqual(esc.body.data.status, "created");
+  emails.length = 0;
+  return { conv, row: db.tables.chat_escalations.find((e) => e.id === esc.body.data.escalation_id) };
+};
+const hoursAgo = (n) => new Date(Date.now() - n * 3600e3).toISOString();
+const systemMsgs = (conv) => db.tables.chat_messages.filter((m) => m.conversation_id === conv && m.sender === "system");
+
+test("H21 paused text and timing rules: fixed text with Settings phone/note; customer text every 3 h; staff email hourly, never past the limit", () => {
+  assert.strictEqual(svc.waitingReply({}), "Your chat is paused until our team contacts you. They have your messages and will get back to you soon. If this is an emergency, please contact your nearest emergency service.");
+  assert.match(svc.waitingReply({ handoverPhone: "+91 1", emergencyNote: "Call Dr Rao on 1234." }), /soon\. Call Dr Rao on 1234\. You can also call us on \+91 1\.$/);
+  const now = new Date("2026-12-21T12:00:00Z");
+  const h = (n) => new Date(now.getTime() - n * 3600e3).toISOString();
+  const esc = { status: "open", created_at: h(5), alert_count: 1, last_alert_at: h(0.5) };
+  assert.strictEqual(svc.waitingReplyDue(esc, null, now), true);
+  assert.strictEqual(svc.waitingReplyDue(esc, h(6), now), true, "system text from an EARLIER handover does not count");
+  assert.strictEqual(svc.waitingReplyDue(esc, h(2.9), now), false);
+  assert.strictEqual(svc.waitingReplyDue(esc, h(3), now), true);
+  assert.strictEqual(svc.waitingReplyDue({ ...esc, status: "resolved" }, null, now), false);
+  assert.strictEqual(svc.wroteAgainDue(esc, now), false);
+  assert.strictEqual(svc.wroteAgainDue({ ...esc, last_alert_at: h(1) }, now), true);
+  assert.strictEqual(svc.wroteAgainDue({ ...esc, last_alert_at: null }, now), true);
+  assert.strictEqual(svc.wroteAgainDue({ ...esc, last_alert_at: h(9), alert_count: 30 }, now), false);
+});
+
+test("H22 paused chat: first new message gets the paused text (saved as system) + ONE 'wrote again' email; a burst right after gets nothing more", async () => {
+  const { conv, row } = await openHandover();
+  row.last_alert_at = hoursAgo(2); // first email went 2 h ago
+  const r = await call(ctl.messageIn, msgIn({ body: "hello??" }));
+  assert.strictEqual(r.statusCode, 200);
+  assert.strictEqual(r.body.data.ai_paused, true);
+  assert.match(r.body.data.waiting_reply, /^Your chat is paused until our team contacts you\..*call us on \+91 98480 00000\.$/);
+  assert.strictEqual(systemMsgs(conv).length, 1);
+  assert.strictEqual(systemMsgs(conv)[0].body, r.body.data.waiting_reply);
+  assert.deepStrictEqual(emails.map((e) => e.to), ["owner@smile.test"], "active admins only");
+  assert.match(emails[0].subject, /^Customer wrote again: Complaint from WhatsApp - Smile <Dental>$/);
+  assert.ok(!emails[0].html.includes("hello??"), "no chat text in the email");
+  assert.ok(emails[0].html.includes("Smile &lt;Dental&gt;"));
+  assert.strictEqual(row.alert_count, 2);
+  assert.ok(Date.parse(row.last_alert_at) > Date.now() - 60e3);
+  for (const body of ["anyone?", "this is bad", "please"]) {
+    const again = await call(ctl.messageIn, msgIn({ body }));
+    assert.strictEqual(again.body.data.ai_paused, true);
+    assert.strictEqual(again.body.data.waiting_reply, null);
+  }
+  assert.strictEqual(emails.length, 1);
+  assert.strictEqual(systemMsgs(conv).length, 1);
+  assert.strictEqual(db.tables.chat_messages.filter((m) => m.conversation_id === conv && m.direction === "in").length, 5, "every customer message still saved");
+});
+
+test("H23 still waiting 3 hours later: the paused text again; staff email again only if the last one is an hour old", async () => {
+  const { conv, row } = await openHandover("asked_for_person");
+  await call(ctl.messageIn, msgIn({ body: "hi?" })); // text #1, email blocked (first email just now)
+  assert.strictEqual(emails.length, 0, "first alert was moments ago: no extra email");
+  systemMsgs(conv)[0].created_at = hoursAgo(3);
+  const r = await call(ctl.messageIn, msgIn({ body: "still there?" }));
+  assert.match(r.body.data.waiting_reply, /^Your chat is paused/);
+  assert.strictEqual(systemMsgs(conv).length, 2);
+  assert.strictEqual(emails.length, 0);
+  row.last_alert_at = hoursAgo(1.5);
+  await call(ctl.messageIn, msgIn({ body: "hello" }));
+  assert.strictEqual(emails.length, 1);
+});
+
+test("H24 no paused text when: WhatsApp repeats a message, the AI is not paused, or the handover was resolved", async () => {
+  const { conv, row } = await openHandover();
+  row.last_alert_at = hoursAgo(2);
+  const m = msgIn({ body: "hello??" });
+  await call(ctl.messageIn, m);
+  emails.length = 0;
+  systemMsgs(conv)[0].created_at = hoursAgo(4); // a text AND an email would be due now...
+  row.last_alert_at = hoursAgo(2);
+  const dup = await call(ctl.messageIn, internal({ ...m.body })); // ...but this is only WhatsApp repeating a message
+  assert.strictEqual(dup.body.data.duplicate, true);
+  assert.strictEqual(dup.body.data.waiting_reply, null);
+  assert.strictEqual(emails.length, 0);
+  row.status = "resolved";
+  const after = await call(ctl.messageIn, msgIn({ body: "thanks" }));
+  assert.strictEqual(after.body.data.ai_paused, false);
+  assert.strictEqual(after.body.data.waiting_reply, null);
+  assert.strictEqual(systemMsgs(conv).length, 1);
+  const other = await call(ctl.messageIn, msgIn({ customer_phone: "919000000001", body: "hi" }));
+  assert.strictEqual(other.body.data.waiting_reply, null);
+  assert.strictEqual(emails.length, 0);
+});
+
+test("H25 the pause never breaks: lookup error, save error or email down -> still 200 and paused; nothing repeats every message", async () => {
+  const { conv, row } = await openHandover();
+  row.last_alert_at = hoursAgo(2);
+  db.failNext = { table: "chat_escalations", op: "select" };
+  const a = await call(ctl.messageIn, msgIn({ body: "x1" }));
+  assert.strictEqual(a.statusCode, 200);
+  assert.strictEqual(a.body.data.ai_paused, true);
+  assert.strictEqual(a.body.data.waiting_reply, null);
+  emailFails = true;
+  const b = await call(ctl.messageIn, msgIn({ body: "x2" }));
+  assert.match(b.body.data.waiting_reply, /^Your chat is paused/, "email down: the customer still gets the text");
+  assert.strictEqual(emails.length, 0);
+  assert.strictEqual(row.alert_count, 1, "a failed email is not counted");
+  assert.ok(Date.parse(row.last_alert_at) > Date.now() - 60e3, "but the hourly slot was used, so no email storm when it is back");
+  emailFails = false;
+  systemMsgs(conv)[0].created_at = hoursAgo(4);
+  const realFrom = db.from.bind(db);
+  db.from = (t) => { const c = realFrom(t); if (t === "chat_messages") { const ins = c.insert; c.insert = (p) => (p.sender === "system" ? (db.failNext = { table: t, op: "insert" }, ins(p)) : ins(p)); } return c; };
+  try {
+    const c = await call(ctl.messageIn, msgIn({ body: "x3" }));
+    assert.strictEqual(c.statusCode, 200);
+    assert.strictEqual(c.body.data.waiting_reply, null, "text not saved -> not sent (else it would repeat on every message)");
+  } finally { db.from = realFrom; }
+});
+
+test("H26 two messages at the same moment: one 'wrote again' email, not two", async () => {
+  const { row } = await openHandover();
+  row.last_alert_at = hoursAgo(2);
+  await Promise.all([call(ctl.messageIn, msgIn({ body: "a" })), call(ctl.messageIn, msgIn({ body: "b" }))]);
+  assert.strictEqual(emails.length, 1);
+});
+
+test("H27 a NEW handover soon after an old one: the paused text is sent again (the old handover's text doesn't count)", async () => {
+  const { conv, row } = await openHandover("asked_for_person");
+  await call(ctl.messageIn, msgIn({ body: "hi?" }));
+  assert.strictEqual(systemMsgs(conv).length, 1);
+  row.status = "resolved";
+  row.created_at = hoursAgo(2); systemMsgs(conv)[0].created_at = hoursAgo(1); // old handover + its text, 1 h ago
+  const esc2 = await call(ctl.escalate, internal({ clinic_id: A, conversation_id: conv, type: "complaint", reason: "Unhappy again today" }));
+  assert.strictEqual(esc2.body.data.status, "created");
+  const r = await call(ctl.messageIn, msgIn({ body: "hello??" }));
+  assert.match(r.body.data.waiting_reply, /^Your chat is paused/);
+  assert.strictEqual(systemMsgs(conv).length, 2);
 });

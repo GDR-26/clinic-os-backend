@@ -135,6 +135,39 @@ const handoverReply = (type, { handoverPhone = null, emergencyNote = null } = {}
   return `I've passed your request to our team and a staff member will get back to you here soon.${call}`;
 };
 
+/**
+ * Fixed text for a customer who writes again while their chat is paused (never AI-written).
+ * Tells them the chat is paused, that the team has their messages, and what to do in an emergency.
+ */
+const waitingReply = ({ handoverPhone = null, emergencyNote = null } = {}) => {
+  const emergency = emergencyNote ? ` ${emergencyNote}` : " If this is an emergency, please contact your nearest emergency service.";
+  return `Your chat is paused until our team contacts you. They have your messages and will get back to you soon.${emergency}${handoverPhone ? ` You can also call us on ${handoverPhone}.` : ""}`;
+};
+
+// ── a customer writes again while waiting ──
+const WAITING_REPLY_EVERY_MS = 3 * 60 * 60 * 1000; // the paused text: at most once per 3 hours per chat
+const WROTE_AGAIN_EVERY_MS = 60 * 60 * 1000;       // the "wrote again" staff email: at most once per hour per handover
+
+/**
+ * Is the paused text due? lastSystemAt = when the chat last got a system message (or null).
+ * Due if it never got one since this handover started, or the last one is 3+ hours old.
+ */
+const waitingReplyDue = (esc, lastSystemAt, now = new Date()) => {
+  if (!esc || esc.status !== "open") return false;
+  if (!lastSystemAt) return true;
+  const last = new Date(lastSystemAt).getTime();
+  if (last < new Date(esc.created_at).getTime()) return true; // from an earlier handover
+  return now.getTime() - last >= WAITING_REPLY_EVERY_MS;
+};
+
+/** Is a "customer wrote again" email due? Not within an hour of the last email; never past the email limit. */
+const wroteAgainDue = (esc, now = new Date()) => {
+  if (!esc || esc.status !== "open") return false;
+  if ((Number(esc.alert_count) || 0) >= MAX_ALERTS) return false;
+  if (!esc.last_alert_at) return true;
+  return now.getTime() - new Date(esc.last_alert_at).getTime() >= WROTE_AGAIN_EVERY_MS;
+};
+
 // ── staff reminder emails for handovers that are still open ──
 const FIRST_REMINDER_MS = 4 * 60 * 60 * 1000;
 const LATER_REMINDER_MS = 24 * 60 * 60 * 1000;
@@ -172,8 +205,13 @@ module.exports = {
   checkOutgoing,
   ESCALATION_TYPES,
   SERIOUS,
-  checkEscalation,
+  checkEscalation, 
   handoverReply,
+  waitingReply,
+  waitingReplyDue,
+  wroteAgainDue,
+  WAITING_REPLY_EVERY_MS,
+  WROTE_AGAIN_EVERY_MS,
   reminderDue,
   MAX_ALERTS,
   displayPhone,
