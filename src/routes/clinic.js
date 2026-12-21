@@ -12,6 +12,7 @@ const businessSettingsController = require("../controllers/businessSettingsContr
 const catalogController = require("../controllers/catalogController");
 const teamController = require("../controllers/teamController");
 const bookingCheckController = require("../controllers/bookingCheckController");
+const sheetImportController = require("../controllers/sheetImportController");
 
 router.use(enforceClinicIsolation);
 
@@ -48,5 +49,6 @@ router.delete("/team/:id/time-off/:offId", requireAdmin, teamController.deleteTi
 // only an admin's answer can free a time whose outcome was uncertain.
 router.get("/bookings-to-check", requireAdmin, bookingCheckController.listToCheck);
 router.post("/bookings-to-check/:id/resolve", requireAdmin, bookingCheckController.resolve);
+router.post("/appointments/import-sheet", requireAdmin, sheetImportController.importSheet);
 
 module.exports = router;
