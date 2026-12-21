@@ -616,3 +616,22 @@ test("H27 a NEW handover soon after an old one: the paused text is sent again (t
   assert.match(r.body.data.waiting_reply, /^Your chat is paused/);
   assert.strictEqual(systemMsgs(conv).length, 2);
 });
+
+
+test("H28 resolved list shows WHO resolved it: own business staff name only, never the user id", async () => {
+  const { c1 } = await twoChats();
+  db.tables.users.find((u) => u.id === RECEPTION_A).full_name = "Priya Desk";
+  db.tables.users.find((u) => u.id === ADMIN_B).full_name = "Other Owner";
+  const e1 = (await call(ctl.escalate, internal({ clinic_id: A, conversation_id: c1, type: "complaint", reason: "Rude staff" }))).body.data.escalation_id;
+  await call(ctl.resolveEscalation, staff({ role: "receptionist", userId: RECEPTION_A, params: { id: e1 }, body: { note: "Called her" } }));
+  const e2 = (await call(ctl.escalate, internal({ clinic_id: A, conversation_id: c1, type: "asked_for_person", reason: "Wants a call" }))).body.data.escalation_id;
+  // a row pointing at ANOTHER business's user (should never happen) must not leak that name
+  Object.assign(db.tables.chat_escalations.find((x) => x.id === e2), { status: "resolved", resolved_how: "staff", resolved_by: ADMIN_B, resolved_at: new Date().toISOString() });
+  const list = (await call(ctl.listEscalations, staff({ query: { status: "resolved" } }))).body.data.escalations;
+  const byId = Object.fromEntries(list.map((x) => [x.id, x]));
+  assert.strictEqual(byId[e1].resolved_by_name, "Priya Desk");
+  assert.strictEqual(byId[e2].resolved_by_name, null);
+  assert.ok(!JSON.stringify(list).includes(RECEPTION_A), "no user ids in the list");
+  const open = (await call(ctl.listEscalations, staff())).body.data.escalations;
+  assert.ok(open.every((x) => x.resolved_by_name === null));
+});

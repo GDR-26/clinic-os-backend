@@ -430,9 +430,9 @@ const listEscalations = async (req, res) => {
   if (!clinicId) return undefined;
   const status = (req.query && req.query.status) || "open";
   if (!["open", "resolved"].includes(status)) return sendError(res, "status must be open or resolved.", 400);
-  try {
+  try { 
     const { data, error } = await supabase.from("chat_escalations")
-      .select("id, conversation_id, type, reason, status, created_at, auto_resume_at, resolved_at, resolved_how, resolution_note")
+      .select("id, conversation_id, type, reason, status, created_at, auto_resume_at, resolved_at, resolved_how, resolution_note, resolved_by")
       .eq("clinic_id", clinicId).eq("status", status).order("created_at", { ascending: false }).limit(100);
     if (error) throw error;
     const ids = [...new Set((data || []).map((e) => e.conversation_id).filter(Boolean))];
@@ -443,11 +443,21 @@ const listEscalations = async (req, res) => {
       chats = r.data || [];
     }
     const chatOf = Object.fromEntries(chats.map((c) => [c.id, c]));
+        // Who resolved it: names of THIS business's staff only (a deleted user just shows no name).
+    const staffIds = [...new Set((data || []).map((e) => e.resolved_by).filter(Boolean))];
+    let staff = [];
+    if (staffIds.length) {
+      const r = await supabase.from("users").select("id, full_name").eq("clinic_id", clinicId).in("id", staffIds);
+      if (r.error) throw r.error;
+      staff = r.data || [];
+    }
+    const nameOf = Object.fromEntries(staff.map((u) => [u.id, u.full_name]));
     return sendSuccess(res, "Handovers", {
       escalations: (data || []).map((e) => ({
         ...publicHandover(e), status: e.status, conversation_id: e.conversation_id,
         customer: chatOf[e.conversation_id] ? { name: chatOf[e.conversation_id].customer_name, phone: chatOf[e.conversation_id].customer_phone } : null,
         resolved_at: e.resolved_at || null, resolved_how: e.resolved_how || null, resolution_note: e.resolution_note || null,
+        resolved_by_name: (e.resolved_by && nameOf[e.resolved_by]) || null,
       })),
     });
   } catch (error) {
