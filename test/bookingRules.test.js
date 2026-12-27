@@ -280,6 +280,26 @@ test("B10 /slots: open day sends the hours to n8n and returns only allowed free 
   assert.strictEqual(res.body.data.total, 2);
 });
 
+test("B10b /slots with a main calendar: n8n gets the calendars, its events decide, nothing private comes back", async () => {
+  db.tables.business_settings.find((r) => r.clinic_id === CLINIC_A).main_calendar_id = "main@clinic.test";
+  const date = "2027-01-06";
+  const event = (s, e, x = {}) => ({ id: "g1", start: { dateTime: `${date}T${s}:00+05:30` }, end: { dateTime: `${date}T${e}:00+05:30` }, ...x });
+  slotsReply = () => ({ calendars: [{ id: "main@clinic.test", ok: true, events: [event("09:00", "10:00")] }] });
+  let res = await call(ctl.getSlots, publicReq({ query: { date } }));
+  assert.deepStrictEqual([n8nCalls[0].grid.main_calendar, n8nCalls[0].grid.calendars], ["main@clinic.test", ""], "nobody has their own calendar here");
+  const times = res.body.data.available.map((s) => s.value.slice(11, 16));
+  assert.ok(!times.includes("09:00") && !times.includes("09:30") && times.includes("10:00"), times.join());
+  assert.strictEqual(res.body.data.total, times.length);
+  assert.ok(!JSON.stringify(res.body).includes("clinic.test"), "a calendar address must never reach the public form");
+  // Google can't be read: no times, and the form says to try again instead of "fully booked".
+  for (const calendars of [[{ id: "main@clinic.test", ok: false, events: [] }], []]) {
+    slotsReply = () => ({ calendars });
+    res = await call(ctl.getSlots, publicReq({ query: { date } }));
+    assert.deepStrictEqual([res.statusCode, res.body.data.available, res.body.data.closed], [200, [], false]);
+    assert.match(res.body.data.message, /try again/);
+  }
+});
+
 test("B11 no settings row = fail closed: no slots, no booking, n8n never called", async () => {
   db.tables.business_settings = db.tables.business_settings.filter((r) => r.clinic_id !== CLINIC_A);
   assert.strictEqual((await call(ctl.getSlots, publicReq({ query: { date: "2027-01-06" } }))).statusCode, 503);

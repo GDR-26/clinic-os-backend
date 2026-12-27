@@ -136,10 +136,13 @@ const callN8n = async (path, method = "POST", body = null, queryParams = {}, cli
  * getAvailableSlots - Gets available appointment slots for a date
  * grid (Settings Batch C, optional): { hours: "09:00-13:00,14:00-19:00", step: 30, tz_offset: "+05:30" }
  * = the business's opening hours for that date, so n8n's Generate Slots builds the same grid.
+ * duration (Multi-staff Part 2d) = the service length in minutes, so n8n checks the whole visit.
+ * main_calendar + calendars (doctor calendars) = the Google calendars to read: the business's main one
+ * and, comma separated, the own calendars of the people who could take this booking.
  */
 const getAvailableSlots = async (date, clinicId, grid = {}) => {
-  const { hours, step, tz_offset, duration } = grid || {};
-  return callN8n("get-slots", "GET", null, { date, hours, step, tz_offset, duration }, clinicId);
+  const { hours, step, tz_offset, duration, main_calendar, calendars } = grid || {};
+  return callN8n("get-slots", "GET", null, { date, hours, step, tz_offset, duration, main_calendar, calendars }, clinicId);
 };
 
 /**

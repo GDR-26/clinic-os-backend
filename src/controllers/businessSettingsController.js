@@ -28,6 +28,7 @@ const {
   SETTINGS_COLUMNS, ALL_SETTINGS_COLUMNS, DEFAULT_SETTINGS, isUuid, buildSettingsUpdates, toPublicSettings, settingsOptions,
   todayIn, addDays, checkClosedDate, buildBusinessContext,
 } = require("../services/businessSettingsService");
+const { usedByOtherBusiness, NOT_YOURS } = require("../services/calendarRules");
 
 // The business id must be a real id. A super admin must pick one with ?clinicId=.
 const businessId = (req, res) => {
@@ -70,6 +71,7 @@ const updateSettings = async (req, res) => {
     const { data: clinic, error: clinicError } = await supabase.from("clinics").select("id").eq("id", clinicId).maybeSingle();
     if (clinicError) throw clinicError;
     if (!clinic) return sendError(res, "Business not found.", 404);
+    if (updates.main_calendar_id && await usedByOtherBusiness(supabase, clinicId, updates.main_calendar_id)) return sendError(res, NOT_YOURS, 409);
 
     const row = { ...updates, clinic_id: clinicId, updated_at: new Date().toISOString(), updated_by: req.user.id };
     const { data, error } = await supabase
@@ -77,6 +79,7 @@ const updateSettings = async (req, res) => {
       .upsert(row, { onConflict: "clinic_id" })
       .select(ALL_SETTINGS_COLUMNS)
       .single();
+    if (error && error.code === "23505") return sendError(res, NOT_YOURS, 409); // two businesses saved it at the same moment
     if (error || !data) throw error || new Error("not saved");
 
     await createAuditLog({

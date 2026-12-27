@@ -362,3 +362,18 @@ test("B16 route wiring: edits need requireAdmin; the n8n context needs the inter
   assert.ok(ctx);
   assert.strictEqual(ctx.route.stack[0].handle, internalAuth);
 });
+
+test("B17 main calendar: an admin saves their own; one that belongs to another business is refused and nothing changes", async () => {
+  settingsOf(CLINIC_B).main_calendar_id = "glow@salon.test";
+  db.tables.team_members = [{ clinic_id: CLINIC_B, calendar_id: "stylist@salon.test" }];
+  for (const taken of ["glow@salon.test", " GLOW@salon.test", "stylist@salon.test"]) {
+    const res = await call(ctl.updateSettings, req({ body: { main_calendar_id: taken } }));
+    assert.strictEqual(res.statusCode, 409, taken);
+    assert.ok(!/salon|glow|another/i.test(res.body.message), "doesn't say who uses it");
+  }
+  assert.strictEqual(writes("business_settings").length, 0);
+  const ok = await call(ctl.updateSettings, req({ body: { main_calendar_id: "Smile@clinic.test", clinic_id: CLINIC_B } }));
+  assert.deepStrictEqual([ok.statusCode, ok.body.data.settings.main_calendar_id], [200, "smile@clinic.test"]);
+  assert.strictEqual(settingsOf(CLINIC_B).main_calendar_id, "glow@salon.test");
+  assert.strictEqual((await call(ctl.updateSettings, req({ body: { main_calendar_id: "smile@clinic.test" } }))).statusCode, 200, "saving your own again is fine");
+});

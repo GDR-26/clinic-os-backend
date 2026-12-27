@@ -253,7 +253,7 @@ test("public /book sends clinic_id = N8N_CLINIC_ID, ignores browser clinic_id, k
   // Multi-staff Part 2 adds the real end time, the person (none here = shared lane) and the record id.
   assert.deepEqual(n8nCalls[0].body, {
     name: "Test", phone: "9876543210", booking_time: `${D1}T10:00:00+05:30`, service: "Cleaning", mail: "t@example.test", clinic_id: SMILE,
-    end_time: new Date(Date.parse(`${D1}T10:30:00+05:30`)).toISOString(), duration_minutes: 30, staff_name: "", calendar_id: "",
+    end_time: new Date(Date.parse(`${D1}T10:30:00+05:30`)).toISOString(), duration_minutes: 30, staff_name: "", calendar_id: "", main_calendar: "", ignore: "",
     appointment_id: "00000000-0000-4000-8000-00000000000a",
   });
   assert.equal(db.audit[0].clinic_id, SMILE);

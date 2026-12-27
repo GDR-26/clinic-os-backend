@@ -12,7 +12,8 @@ const supabase = require("../config/supabase");
 const { SETTINGS_COLUMNS, todayIn } = require("../services/businessSettingsService");
 const bookingRules = require("../services/bookingRulesService");
 // Multi-staff Part 2: the booking record (Supabase first, then n8n). See src/services/appointmentService.js.
-const { getAppointmentService } = require("../services/appointmentService");
+const { getAppointmentService, MESSAGES: BOOKING_MESSAGES } = require("../services/appointmentService");
+const { calendarsOf } = require("../services/calendarRules");
 
 /**
  * clinicForRequest - The ONLY place a controller gets a clinic ID from.
@@ -82,7 +83,8 @@ const getSlots = async (req, res) => {
     if (!rules) return sendError(res, bookingRules.MESSAGES.not_set_up, 503);
 
     // Multi-staff Part 2: the grid is kept only where a person (or the shared lane) can fit the whole service.
-    const a = await getAppointmentService().availability({
+    const service = getAppointmentService();
+    const a = await service.availability({
       clinicId, date, booking: rules, serviceName: serviceParam(req.query.service), notice: noticeFor(req),
     });
     const { day } = a;
@@ -100,9 +102,25 @@ const getSlots = async (req, res) => {
       });
     }
 
+    const main = await service.mainCalendar(clinicId);
     const result = await n8nService.getAvailableSlots(date, clinicId, {
       hours: day.ranges.join(","), step: day.step, tz_offset: day.offset, duration: a.duration,
+      ...(main ? { main_calendar: main, calendars: calendarsOf(a.lanes, main).join(",") } : {}),
     });
+
+    // Newer n8n workflow: it returns the events of every calendar, and we decide who is free.
+    if (result && Array.isArray(result.calendars)) {
+      const { slots, unreadable } = await service.withCalendars({ clinicId, a, calendars: result.calendars, main });
+      const open = slots.map(({ value, display }) => ({ value, display }));
+      if (unreadable) console.error("getSlots: no calendar could be read"); // no addresses in the log
+      return sendSuccess(res, "Slots retrieved", {
+        date, available: open, total: open.length,
+        ...(unreadable ? { closed: false, message: BOOKING_MESSAGES.calendar_unreadable }
+          : open.length ? {} : { closed: false, message: "No free times left on this day." }),
+      });
+    }
+
+    // Older n8n workflow (one fixed calendar): it already removed the taken times itself.
     // n8n still removes times taken in Google Calendar (manual events, older bookings).
     const available = bookingRules.keepOffered(result && result.available, { ...day, slots: a.slots });
     sendSuccess(res, "Slots retrieved", { date, available, total: available.length });

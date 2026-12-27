@@ -51,7 +51,8 @@ const SETTINGS_COLUMNS = [
 // The Settings page also reads the reminder columns (Settings Batch D). Kept OUT of SETTINGS_COLUMNS
 // on purpose: WhatsApp and booking keep working even if the Batch D SQL is missing.
 // Same for the AI Receptionist columns (chat keep-time, AI restart after a handover).
-const ALL_SETTINGS_COLUMNS = `${SETTINGS_COLUMNS}, ${REMINDER_COLUMNS.join(", ")}, ${CHAT_COLUMNS.join(", ")}`;
+// Same for the main Google Calendar address (doctor calendars): only booking and this page read it.
+const ALL_SETTINGS_COLUMNS = `${SETTINGS_COLUMNS}, main_calendar_id, ${REMINDER_COLUMNS.join(", ")}, ${CHAT_COLUMNS.join(", ")}`;
 
 // What a business sees before it has saved anything (same as the database defaults).
 const DEFAULT_SETTINGS = Object.freeze({
@@ -59,7 +60,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   website_url: null, maps_url: null, review_url: null, booking_url: null,
   assistant_name: null, greeting: null, tone: "friendly", handover_phone: null, emergency_note: null,
   extra_rules: [], weekly_hours: {}, slot_step_minutes: 30, min_notice_minutes: 60, max_days_ahead: 30,
-  gap_minutes: 0, updated_at: null, ...REMINDER_DEFAULTS, ...CHAT_DEFAULTS,
+  gap_minutes: 0, main_calendar_id: null, updated_at: null, ...REMINDER_DEFAULTS, ...CHAT_DEFAULTS,
 });
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -68,6 +69,19 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 // Control characters (except normal spaces) are never allowed in saved text.
 // eslint-disable-next-line no-control-regex
 const CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+
+// Google Calendar id: an address like name@gmail.com or abc123@group.calendar.google.com (same rule as the database).
+const CALENDAR_RE = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$/;
+
+/** A calendar address typed by an admin: { value } (null = cleared) or { error }. Saved without spaces, in small letters. */
+const cleanCalendarId = (raw, label = "Calendar") => {
+  if (raw !== null && typeof raw !== "string") return { error: `${label} must be a calendar address.` };
+  const c = (raw || "").trim().toLowerCase();
+  if (c && (c.length < 3 || c.length > 200 || !CALENDAR_RE.test(c))) {
+    return { error: `${label} must look like name@gmail.com or ...@group.calendar.google.com.` };
+  }
+  return { value: c || null };
+};
 
 const isUuid = (v) => typeof v === "string" && UUID_RE.test(v);
 
@@ -229,6 +243,12 @@ const buildSettingsUpdates = (body = {}, { isSuperAdmin = false } = {}) => {
     if (has("min_notice_minutes")) take("min_notice_minutes", intIn(body.min_notice_minutes, "Minimum notice", { min: 0, max: 10080 }));
     if (has("max_days_ahead")) take("max_days_ahead", intIn(body.max_days_ahead, "How far ahead", { min: 1, max: 365 }));
     if (has("gap_minutes")) take("gap_minutes", intIn(body.gap_minutes, "Gap between appointments", { min: 0, max: 120 }));
+    if (has("main_calendar_id")) {
+      const c = cleanCalendarId(body.main_calendar_id, "Main calendar");
+      // Never emptied once in use: every booking without a personal calendar goes there.
+      if (!c.error && !c.value) return { error: "Type the address of your main Google Calendar.", status: 400 };
+      take("main_calendar_id", c);
+    }
     const reminders = checkReminderUpdates(body);
     if (reminders.error) return { error: reminders.error, status: 400 };
     Object.assign(u, reminders.updates); 
@@ -403,6 +423,7 @@ module.exports = {
   isUuid,
   isValidTimezone,
   cleanLine,
+  cleanCalendarId,
   validateWeeklyHours,
   buildSettingsUpdates,
   toPublicSettings,
