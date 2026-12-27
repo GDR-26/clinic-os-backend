@@ -75,6 +75,25 @@ const bookingRateLimiter = rateLimit({
 });
 
 // ─────────────────────────────────────────
+// NEW BOOKING FORM (per internet connection)
+// times: each look may start one n8n run. find: Booking IDs can't be guessed by trying.
+// ─────────────────────────────────────────
+const timesRateLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 40,
+  message: { success: false, message: "Too many tries. Please wait a minute and try again." },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+const findRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  message: { success: false, message: "Too many tries. Please wait 15 minutes and try again." },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+// ─────────────────────────────────────────
 // PASSWORD RESET RATE LIMITER
 // Strict — prevents email spam
 // ─────────────────────────────────────────
@@ -150,6 +169,8 @@ module.exports = {
   globalRateLimiter,
   loginRateLimiter,
   bookingRateLimiter,
+  timesRateLimiter,
+  findRateLimiter,
   passwordResetRateLimiter,
   knowledgeRateLimiter,
   knowledgeUploadRateLimiter,

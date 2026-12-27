@@ -325,9 +325,11 @@ const formatHours = (weekly = {}) => {
 // Text going into the AI prompt: one line, no {{ }} (looks like n8n code). Used on EVERY value.
 const promptSafe = (v) => String(v == null ? "" : v).replace(/[\r\n\t]+/g, " ").replace(/\{\{/g, "{ {").replace(/\}\}/g, "} }").trim();
 
-const actionLink = (bookingUrl, action) => {
+// linkCode = the customer's personal code (bookingLinkService): the form fills in their name and number.
+const actionLink = (bookingUrl, action, linkCode = null) => {
   const u = new URL(bookingUrl);
   u.searchParams.set("action", action);
+  if (linkCode) u.searchParams.set("c", linkCode);
   return u.toString();
 };
 
@@ -354,7 +356,7 @@ const RULES = {
  * rules_block    = Replyo's safety rules for this business type (placed in the rules part).
  * replies        = the exact link messages, so the AI never has to type a link itself.
  */
-const buildBusinessContext = ({ clinic, settings, closedDates = [], now = new Date() }) => {
+const buildBusinessContext = ({ clinic, settings, closedDates = [], now = new Date(), linkCode = null }) => {
   const s = { ...DEFAULT_SETTINGS, ...settings };
   const type = BUSINESS_TYPES[s.business_type] || BUSINESS_TYPES.other;
   const tz = isValidTimezone(s.timezone) ? s.timezone : DEFAULT_SETTINGS.timezone;
@@ -391,10 +393,10 @@ const buildBusinessContext = ({ clinic, settings, closedDates = [], now = new Da
   const fallback = handover ? `please call us on ${promptSafe(handover)}` : "please contact us directly";
   const replies = s.booking_url
     ? {
-      book: `Book your appointment here${emoji}\n${actionLink(s.booking_url, "book")}`,
-      reschedule: `Reschedule your appointment here${emoji}\n${actionLink(s.booking_url, "reschedule")}`,
-      cancel: `Cancel your appointment here${emoji}\n${actionLink(s.booking_url, "cancel")}`,
-      lookup: `Check your appointment here${emoji}\n${actionLink(s.booking_url, "reschedule")}\nEnter your Booking ID and the phone number you booked with.`,
+      book: `Book your appointment here${emoji}\n${actionLink(s.booking_url, "book", linkCode)}`,
+      reschedule: `Reschedule your appointment here${emoji}\n${actionLink(s.booking_url, "reschedule", linkCode)}`,
+      cancel: `Cancel your appointment here${emoji}\n${actionLink(s.booking_url, "cancel", linkCode)}`,
+      lookup: `Check your appointment here${emoji}\n${actionLink(s.booking_url, "reschedule", linkCode)}\nEnter your Booking ID and the phone number you booked with.`,
     }
     : {
       book: `To book an appointment, ${fallback}${emoji}`,

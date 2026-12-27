@@ -29,6 +29,7 @@ const {
   todayIn, addDays, checkClosedDate, buildBusinessContext,
 } = require("../services/businessSettingsService");
 const { usedByOtherBusiness, NOT_YOURS } = require("../services/calendarRules");
+const { getBookingLinkService } = require("../services/bookingLinkService");
 
 // The business id must be a real id. A super admin must pick one with ?clinicId=.
 const businessId = (req, res) => {
@@ -179,10 +180,22 @@ const deleteClosedDate = async (req, res) => {
   }
 };
 
+/** The customer's own link code, or null. Trouble here only means the normal links: it must never stop the AI's answer. */
+const personalCode = async (clinicId, conversationId) => {
+  if (!isUuid(conversationId)) return null;
+  try {
+    return await getBookingLinkService().codeFor(clinicId, conversationId);
+  } catch (error) {
+    console.error("business context: no personal link", (error && (error.code || error.name)) || "unknown");
+    return null;
+  }
+};
+
 /**
  * POST /api/internal/whatsapp/business-context  (n8n, internal key) { clinic_id }
  * clinic_id must come from resolve-clinic. Unknown business 404, inactive 403, no settings 404:
  * in every one of those cases n8n must NOT run the AI.
+ * conversation_id (optional, from "Save Incoming Message") makes the booking links personal (personalCode).
  */
 const getBusinessContext = async (req, res) => {
   const clinicId = req.body && req.body.clinic_id;
@@ -208,7 +221,8 @@ const getBusinessContext = async (req, res) => {
       .limit(10);
     if (datesError) throw datesError;
 
-    const context = buildBusinessContext({ clinic, settings, closedDates: closedDates || [] });
+    const linkCode = settings.booking_url ? await personalCode(id, req.body.conversation_id) : null;
+    const context = buildBusinessContext({ clinic, settings, closedDates: closedDates || [], linkCode });
     return sendSuccess(res, "Business context", { clinic_id: id, ...context });
   } catch (error) {
     return fail(res, "context", error);

@@ -285,7 +285,7 @@ const rescheduleAppointment = async (req, res) => {
       email = verified.email;
     }
 
-    const requiredCheck = validateRequired(req.body, ["bookingId", "eventId", "new_booking_time"]);
+    const requiredCheck = validateRequired({ bookingId, eventId, new_booking_time }, ["bookingId", "eventId", "new_booking_time"]);
     if (!requiredCheck.valid) return sendError(res, requiredCheck.message);
 
     const rules = await rulesForTime(req, res, new_booking_time);
@@ -340,7 +340,7 @@ const cancelAppointment = async (req, res) => {
     }
 
     // Required: bookingId + eventId (matches Cancel Engine WF validation)
-    const requiredCheck = validateRequired(req.body, ["bookingId", "eventId"]);
+    const requiredCheck = validateRequired({ bookingId, eventId }, ["bookingId", "eventId"]);
     if (!requiredCheck.valid) return sendError(res, requiredCheck.message);
 
     const out = await getAppointmentService().cancel({
@@ -437,5 +437,7 @@ module.exports = {
   findAppointment,
   rescheduleAppointment,
   cancelAppointment,
-  markAttendance
+  markAttendance,
+  getVerifiedAppointment,
+  isEligibleAppointment,
 };

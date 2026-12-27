@@ -21,6 +21,7 @@
 const express = require("express");
 const router = express.Router();
 const proxyController = require("../controllers/proxyController");
+const staffBookingController = require("../controllers/staffBookingController");
 const { verifyToken } = require("../middleware/auth");
 const { requirePermission } = require("../middleware/role");
 const { bookingRateLimiter } = require("../config/rateLimit");
@@ -88,6 +89,24 @@ router.post(
   requirePermission("RESCHEDULE_APPOINTMENT"),
   forStaffClinic,
   proxyController.rescheduleAppointment
+);
+
+// Free times for moving one booking: same person, same length
+router.post(
+  "/staff-move-times",
+  verifyToken,
+  requirePermission("RESCHEDULE_APPOINTMENT"),
+  forStaffClinic,
+  staffBookingController.moveTimes
+);
+
+// Make a visit longer or shorter (the start and the customer's messages stay as they are)
+router.post(
+  "/staff-length",
+  verifyToken,
+  requirePermission("RESCHEDULE_APPOINTMENT"),
+  forStaffClinic,
+  staffBookingController.changeLength
 );
 
 module.exports = router;
