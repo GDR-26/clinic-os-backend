@@ -138,8 +138,8 @@ const callN8n = async (path, method = "POST", body = null, queryParams = {}, cli
  * = the business's opening hours for that date, so n8n's Generate Slots builds the same grid.
  */
 const getAvailableSlots = async (date, clinicId, grid = {}) => {
-  const { hours, step, tz_offset } = grid || {};
-  return callN8n("get-slots", "GET", null, { date, hours, step, tz_offset }, clinicId);
+  const { hours, step, tz_offset, duration } = grid || {};
+  return callN8n("get-slots", "GET", null, { date, hours, step, tz_offset, duration }, clinicId);
 };
 
 /**

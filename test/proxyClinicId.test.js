@@ -240,7 +240,7 @@ test("public /slots sends clinic_id = N8N_CLINIC_ID in the query", async () => {
   assert.equal(r.status, 200);
   assert.equal(n8nCalls.length, 1);
   assert.equal(n8nCalls[0].path, "get-slots");
-  assert.deepEqual(n8nCalls[0].query, { date: D1, hours: "00:00-23:30", step: "30", tz_offset: "+05:30", clinic_id: SMILE });
+  assert.deepEqual(n8nCalls[0].query, { date: D1, hours: "00:00-23:30", step: "30", tz_offset: "+05:30", duration: "30", clinic_id: SMILE });
 });
 
 test("public /book sends clinic_id = N8N_CLINIC_ID, ignores browser clinic_id, keeps fields", async () => {

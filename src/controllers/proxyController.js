@@ -101,7 +101,7 @@ const getSlots = async (req, res) => {
     }
 
     const result = await n8nService.getAvailableSlots(date, clinicId, {
-      hours: day.ranges.join(","), step: day.step, tz_offset: day.offset,
+      hours: day.ranges.join(","), step: day.step, tz_offset: day.offset, duration: a.duration,
     });
     // n8n still removes times taken in Google Calendar (manual events, older bookings).
     const available = bookingRules.keepOffered(result && result.available, { ...day, slots: a.slots });

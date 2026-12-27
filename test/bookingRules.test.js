@@ -275,7 +275,7 @@ test("B10 /slots: open day sends the hours to n8n and returns only allowed free 
   ], total: 4 });
   const res = await call(ctl.getSlots, publicReq({ query: { date: "2027-01-06", clinic_id: CLINIC_B } }));
   assert.strictEqual(res.statusCode, 200);
-  assert.deepStrictEqual(n8nCalls[0], { path: "get-slots", date: "2027-01-06", clinicId: CLINIC_A, grid: { hours: "09:00-13:00,14:00-19:00", step: 30, tz_offset: "+05:30" } });
+  assert.deepStrictEqual(n8nCalls[0], { path: "get-slots", date: "2027-01-06", clinicId: CLINIC_A, grid: { hours: "09:00-13:00,14:00-19:00", step: 30, tz_offset: "+05:30", duration: 30 } });
   assert.deepStrictEqual(res.body.data.available.map((s) => s.value.slice(11, 16)), ["09:00", "18:30"]);
   assert.strictEqual(res.body.data.total, 2);
 });
