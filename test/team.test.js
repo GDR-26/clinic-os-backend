@@ -360,6 +360,10 @@ test("T13 calendar address: saved when valid, cleared with empty, refused when o
   let u = await call(ctl.updateMember, req({ params: { id: RAO }, body: { calendar_id: "abc123@group.calendar.google.com" } }));
   assert.strictEqual(u.statusCode, 200);
   assert.strictEqual(member(RAO).calendar_id, "abc123@group.calendar.google.com");
+  db.tables.business_settings.push({ clinic_id: "99999999-0000-4000-8000-000000000009", main_calendar_id: "main@other.test" }); // another business
+  u = await call(ctl.updateMember, req({ params: { id: RAO }, body: { calendar_id: "Main@other.test" } }));
+  assert.strictEqual(u.statusCode, 409, "another business's calendar is refused");
+  assert.strictEqual(member(RAO).calendar_id, "abc123@group.calendar.google.com");
   u = await call(ctl.updateMember, req({ params: { id: RAO }, body: { calendar_id: "not a calendar" } }));
   assert.strictEqual(u.statusCode, 400);
   assert.strictEqual(svc.checkMember({ calendar_id: "x@y" }, {}).row.calendar_id, "x@y");

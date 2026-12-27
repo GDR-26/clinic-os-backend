@@ -24,7 +24,8 @@
  */
 const rules = require("./appointmentRules");
 const { daySlots, effectiveRules } = require("./bookingRulesService");
-const { addDays, todayIn } = require("./businessSettingsService");
+const calendarRules = require("./calendarRules");
+const { addDays, todayIn, isUuid } = require("./businessSettingsService");
 
 const ROW_COLUMNS = "id, clinic_id, booking_code, lane, team_member_id, staff_name, service_id, service_name, duration_minutes, "
   + "starts_at, ends_at, customer_name, customer_phone, customer_email, status, check_state, check_reason, check_attempts, "
@@ -41,6 +42,7 @@ const MESSAGES = {
   cancel_confirming: "We're still confirming your cancellation. You'll get a WhatsApp message if it went through. Please don't try again yet.",
   taken: "Sorry, this time was just booked. Please choose another time.",
   nobody: "Nobody is taking bookings for this service at that time. Please choose another time.",
+  calendar_unreadable: "We can't load the free times right now. Please try again in a few minutes.",
   overlap_self: "Pick a time that doesn't overlap the current booking, or cancel it and book again.",
   in_progress: "A change to this booking is still being confirmed. Please try again later.",
 };
@@ -114,6 +116,55 @@ const createAppointmentService = ({ db, n8n, now = () => new Date(), notifyAdmin
   };
 
   // ─────────────────────────────────────────
+  // Google calendars (which ones to use, which events to skip)
+  // ─────────────────────────────────────────
+  /** The business's main Google Calendar address, or "" while it isn't set (n8n then uses its old fixed one). */
+  const mainCalendar = async (clinicId) => {
+    const { data, error } = await db.from("business_settings").select("main_calendar_id").eq("clinic_id", clinicId).maybeSingle();
+    if (error) throw error;
+    return (data && data.main_calendar_id) || "";
+  };
+
+  /** Saved bookings (any status) behind the events n8n read: by our record id, Booking ID or Google's event id. */
+  const rowsBehind = async (clinicId, calendars) => {
+    const keys = calendars.flatMap((c) => (c && Array.isArray(c.events) ? c.events : [])).map(calendarRules.eventKeys);
+    const found = new Map();
+    for (const [column, name] of [["id", "ref"], ["booking_code", "code"], ["calendar_event_id", "eventId"]]) {
+      const values = [...new Set(keys.map((k) => k[name]).filter(Boolean))].filter((v) => column !== "id" || isUuid(v));
+      for (let i = 0; i < values.length; i += 50) {
+        const { data, error } = await db.from("appointments").select(ROW_COLUMNS).eq("clinic_id", clinicId).in(column, values.slice(i, i + 50));
+        if (error) throw error;
+        for (const r of data || []) found.set(r.id, r);
+      }
+    }
+    return [...found.values()];
+  };
+
+  /**
+   * withCalendars - the free times of availability() cut down by the calendars n8n read.
+   * Returns { slots, unreadable }.
+   */
+  const withCalendars = async ({ clinicId, a, calendars, main }) => calendarRules.keepCalendarFree({
+    slots: a.slots, lanes: a.lanes, duration: a.duration, calendars, main, sharedLane: clinicId, offset: a.day.offset,
+    rows: await rowsBehind(clinicId, calendars),
+  });
+
+  /**
+   * ignoreFor - events at this time that n8n must NOT treat as "taken" when it checks the calendars one
+   * last time: other people's bookings (the database keeps those apart) and cancelled bookings whose
+   * event was left behind. Sent as text: "id,DENT-..,google-id,...". A booking without a person is
+   * never ignored for someone else, and nothing but cancelled ones is ignored for it.
+   */
+  const ignoreFor = async (clinicId, row) => {
+    const { data, error } = await db.from("appointments").select(ROW_COLUMNS)
+      .eq("clinic_id", clinicId).in("status", [...rules.ACTIVE, "cancelled"]).lt("starts_at", row.ends_at).gt("ends_at", row.starts_at);
+    if (error) throw error;
+    return (data || [])
+      .filter((r) => r.id !== row.id && (r.status === "cancelled" || (row.team_member_id && r.team_member_id && r.lane !== row.lane)))
+      .flatMap((r) => [r.id, r.booking_code, r.calendar_event_id]).filter(Boolean).join(",");
+  };
+
+  // ─────────────────────────────────────────
   // Free times
   // ─────────────────────────────────────────
   /**
@@ -129,7 +180,7 @@ const createAppointmentService = ({ db, n8n, now = () => new Date(), notifyAdmin
     const team = await loadTeam(clinicId, date);
     const lanes = rules.lanesFor({ clinicId, date, dayRanges: day.ranges, team, serviceId: service ? service.id : null });
     const rows = lanes.length ? await rowsAround(clinicId, date) : [];
-    const slots = rules.freeSlots({ slots: day.slots, lanes, rows, duration });
+    const slots = rules.freeSlots({ slots: day.slots, lanes, rows, duration, sharedLane: clinicId });
     return { day, service, duration, lanes, rows, slots, nobody: lanes.length === 0 };
   };
 
@@ -161,8 +212,9 @@ const createAppointmentService = ({ db, n8n, now = () => new Date(), notifyAdmin
     const lanes = rules.orderLanes(a.lanes.filter((l) => slot.lanes.includes(l.id)), a.rows);
     const startIso = new Date(ms).toISOString();
     const endIso = new Date(ms + a.duration * 60000).toISOString();
-    let row = null;
-    let lane = null;
+    const main = await mainCalendar(clinicId);
+
+    // "Anyone": if n8n finds something in the first person's Google Calendar, the next free person is tried.
     for (const l of lanes) {
       const { data, error } = await db.from("appointments").insert({
         clinic_id: clinicId, lane: l.id, team_member_id: l.memberId, staff_name: l.name,
@@ -170,23 +222,28 @@ const createAppointmentService = ({ db, n8n, now = () => new Date(), notifyAdmin
         duration_minutes: a.duration, starts_at: startIso, ends_at: endIso,
         customer_name: String(fields.name).slice(0, 120), customer_phone: phone, customer_email: fields.mail || null,
         status: "pending", check_state: "waiting", check_reason: "book", sent_to_n8n_at: now().toISOString(),
-        source, calendar_id: l.calendarId, created_by: userId,
+        // The calendar really used is saved, so a later reschedule or cancel finds the event even if
+        // the person's (or the business's) calendar address was changed in between.
+        source, calendar_id: l.calendarId || main || null, created_by: userId,
       }).select(ROW_COLUMNS).single();
       if (isOverlapError(error)) continue; // someone took this person a moment ago: try the next one
       if (error) throw error;
-      row = data;
-      lane = l;
-      break;
+      const out = await sendBooking({ clinicId, row: data, fields, phone, main });
+      if (out.kind !== "taken") return out;
     }
-    if (!row) return { kind: "taken", message: MESSAGES.taken };
+    return { kind: "taken", message: MESSAGES.taken };
+  };
 
+  /** The n8n half of one booking attempt: `row` is already saved and holds the time. */
+  const sendBooking = async ({ clinicId, row, fields, phone, main }) => {
     let result;
     let outcome;
     try {
       result = await n8n.bookAppointment({
         name: fields.name, phone, booking_time: fields.booking_time, service: fields.service, mail: fields.mail || "",
-        // New fields for Part 2d (today's n8n ignores them): real length, person and their calendar.
-        end_time: endIso, duration_minutes: a.duration, staff_name: lane.name || "", calendar_id: lane.calendarId || "",
+        // Real length, the person, and the calendars: calendar_id = where the event goes (empty = main).
+        end_time: row.ends_at, duration_minutes: row.duration_minutes, staff_name: row.staff_name || "",
+        calendar_id: row.calendar_id || "", main_calendar: main, ignore: await ignoreFor(clinicId, row),
         appointment_id: row.id,
       }, clinicId);
       outcome = rules.bookOutcome(result);
@@ -239,7 +296,7 @@ const createAppointmentService = ({ db, n8n, now = () => new Date(), notifyAdmin
     const row = await findByCode(clinicId, bookingCode);
     if (!row || !["booked", "pending"].includes(row.status)) {
       if (!row) log.warn("reschedule: no saved record for this booking (made before Part 2?)");
-      return { kind: "passthrough", result: await n8n.rescheduleAppointment(n8nPayload, clinicId) };
+      return { kind: "passthrough", result: await n8n.rescheduleAppointment({ ...n8nPayload, main_calendar: await mainCalendar(clinicId) }, clinicId) };
     }
     if (row.check_state !== "ok" || await waitingHoldOf(clinicId, row.id)) return { kind: "in_progress", message: MESSAGES.in_progress };
 
@@ -249,7 +306,7 @@ const createAppointmentService = ({ db, n8n, now = () => new Date(), notifyAdmin
     const day = daySlots({ date, ...booking, now: now(), notice });
     const lane = await laneOf(clinicId, row, date, day.ranges);
     const rows = (await rowsAround(clinicId, date)).filter((r) => r.id !== row.id);
-    const free = rules.freeSlots({ slots: day.slots.filter((s) => s.ms === ms), lanes: [lane], rows, duration: row.duration_minutes });
+    const free = rules.freeSlots({ slots: day.slots.filter((s) => s.ms === ms), lanes: [lane], rows, duration: row.duration_minutes, sharedLane: clinicId });
     if (!free.length) return { kind: "taken", message: MESSAGES.taken };
     const endMs = ms + row.duration_minutes * 60000;
     if (Date.parse(row.starts_at) < endMs && ms < Date.parse(row.ends_at)) return { kind: "overlap_self", message: MESSAGES.overlap_self };
@@ -271,6 +328,7 @@ const createAppointmentService = ({ db, n8n, now = () => new Date(), notifyAdmin
     try {
       result = await n8n.rescheduleAppointment({
         ...n8nPayload, end_time: hold.ends_at, calendar_id: row.calendar_id || "", appointment_id: row.id,
+        main_calendar: await mainCalendar(clinicId), ignore: await ignoreFor(clinicId, hold),
       }, clinicId);
       outcome = rules.rescheduleOutcome(result);
     } catch (e) {
@@ -298,13 +356,13 @@ const createAppointmentService = ({ db, n8n, now = () => new Date(), notifyAdmin
   const cancel = async ({ clinicId, bookingCode, n8nPayload }) => {
     const row = await findByCode(clinicId, bookingCode);
     if (!row || !["booked", "pending"].includes(row.status)) {
-      return { kind: "passthrough", result: await n8n.cancelAppointment(n8nPayload, clinicId) };
+      return { kind: "passthrough", result: await n8n.cancelAppointment({ ...n8nPayload, main_calendar: await mainCalendar(clinicId) }, clinicId) };
     }
     if (row.check_state !== "ok" || await waitingHoldOf(clinicId, row.id)) return { kind: "in_progress", message: MESSAGES.in_progress };
     let result;
     let outcome;
     try {
-      result = await n8n.cancelAppointment({ ...n8nPayload, calendar_id: row.calendar_id || "", appointment_id: row.id }, clinicId);
+      result = await n8n.cancelAppointment({ ...n8nPayload, calendar_id: row.calendar_id || "", appointment_id: row.id, main_calendar: await mainCalendar(clinicId) }, clinicId);
       outcome = rules.cancelOutcome(result);
     } catch (e) {
       log.error("cancel: n8n outcome unknown", (e && e.name) || "unknown");
@@ -514,7 +572,7 @@ const createAppointmentService = ({ db, n8n, now = () => new Date(), notifyAdmin
   };
 
   return {
-    availability, book, reschedule, cancel, markAttendance, upcomingForMember,
+    availability, mainCalendar, withCalendars, book, reschedule, cancel, markAttendance, upcomingForMember,
     checkWaiting, checkOne, listToCheck, resolve, loadTeam, findService,
   };
 };

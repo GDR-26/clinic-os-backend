@@ -90,22 +90,33 @@ const busyByLane = (rows = []) => {
   return out;
 };
 
+/**
+ * Busy times that count for a lane. A booking in the shared lane (made before people were set up, so
+ * we don't know whose it is) blocks everyone, and everyone's bookings block the shared lane.
+ */
+const busyFor = (lane, busy, sharedLane) => {
+  if (!sharedLane) return busy[lane.id] || [];
+  if (lane.id === sharedLane) return Object.values(busy).flat();
+  return [...(busy[lane.id] || []), ...(busy[sharedLane] || [])];
+};
+
 /** Is this lane free for [startMs, startMs + duration) at local minute `minute`? */
-const laneFree = (lane, minute, startMs, duration, busy) =>
+const laneFree = (lane, minute, startMs, duration, busy, sharedLane = null) =>
   lane.ranges.some(([a, b]) => a <= minute && minute + duration <= b)
-  && !overlapsBusy(startMs, startMs + duration * 60000, busy[lane.id]);
+  && !overlapsBusy(startMs, startMs + duration * 60000, busyFor(lane, busy, sharedLane));
 
 /**
  * freeSlots - the business grid (daySlots().slots, already cut by notice) kept only where at least
  * one lane can fit the whole service. Each slot gets the ids of the free lanes.
+ * sharedLane = the business id, so bookings without a person block everyone (see busyFor).
  */
-const freeSlots = ({ slots = [], lanes = [], rows = [], duration = DEFAULT_DURATION }) => {
+const freeSlots = ({ slots = [], lanes = [], rows = [], duration = DEFAULT_DURATION, sharedLane = null }) => {
   const busy = busyByLane(rows);
   const out = [];
   for (const s of slots) {
     const minute = slotMinute(s.value);
     if (minute === null) continue;
-    const free = lanes.filter((l) => laneFree(l, minute, s.ms, duration, busy)).map((l) => l.id);
+    const free = lanes.filter((l) => laneFree(l, minute, s.ms, duration, busy, sharedLane)).map((l) => l.id);
     if (free.length) out.push({ ...s, lanes: free });
   }
   return out;

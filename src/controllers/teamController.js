@@ -26,6 +26,7 @@ const { sendSuccess, sendError } = require("../utils/response");
 const { createAuditLog, AUDIT_ACTIONS, getClientIp } = require("../middleware/audit");
 const { isUuid, todayIn, isValidTimezone } = require("../services/businessSettingsService");
 const { getAppointmentService } = require("../services/appointmentService");
+const { usedByOtherBusiness, NOT_YOURS } = require("../services/calendarRules");
 const {
   MAX_MEMBERS, MAX_TIME_OFF, MEMBER_COLUMNS, staffLabel, checkMember, checkTimeOff, overlaps, toPublicMember,
 } = require("../services/teamService");
@@ -157,10 +158,11 @@ const listTeam = async (req, res) => {
   }
 };
 
-/** Shared checks for add/update: the login link and the service ids. Returns { status, message } or null. */
+/** Shared checks for add/update: the login link, the calendar and the service ids. Returns { status, message } or null. */
 const linkProblems = async (clinicId, row, serviceIds, memberId = null) => {
   const login = Object.prototype.hasOwnProperty.call(row, "user_id") ? await loginProblem(clinicId, row.user_id, memberId) : null;
   if (login) return login;
+  if (row.calendar_id && await usedByOtherBusiness(supabase, clinicId, row.calendar_id)) return { status: 409, message: NOT_YOURS };
   if (serviceIds && serviceIds.length) {
     const own = await ownServiceIds(clinicId);
     if (serviceIds.some((id) => !own.has(id))) return { status: 400, message: "One of the services isn't on your services list." };
