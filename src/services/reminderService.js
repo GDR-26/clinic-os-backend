@@ -21,6 +21,8 @@
  * ============================================================
  */
 
+const { bookingAddress } = require("../utils/bookingAddress");
+
 const JOBS = ["reminder", "review", "no_show"];
 
 // Allowed choices (same lists as the SQL checks and the app's dropdowns).
@@ -135,10 +137,8 @@ const whenText = (tz, appt, now) => {
 
 const actionLink = (bookingUrl, action) => {
   try {
-    const u = new URL(bookingUrl);
-    if (u.protocol !== "https:") return null;
-    u.searchParams.set("action", action);
-    return u.toString();
+    const u = bookingAddress(bookingUrl, action);
+    return u.protocol === "https:" ? u.toString() : null;
   } catch {
     return null;
   }
@@ -320,6 +320,9 @@ module.exports = {
   reminderRules,
   checkReminderUpdates,
   whenText,
+  dateLabel,
+  timeLabel,
+  oneLine,
   cleanRow,
   planMessages,
 };

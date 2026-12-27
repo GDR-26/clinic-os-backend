@@ -82,10 +82,16 @@ const visitName = (services) => {
 const createAppointmentService = ({
   db, n8n, now = () => new Date(), notifyAdmins = async () => false, log = console,
   onFreed = async () => {}, onBooked = async () => {}, // the waiting list listens here
+  messageFor = async () => "", // the customer's WhatsApp confirmation (bookingMessageService)
 } = {}) => {
   /** Tell the waiting list. Never lets its trouble reach the booking that caused it. */
   const tell = async (listener, ...args) => {
     try { await listener(...args); } catch (e) { log.error("waiting list: not told about a change", (e && (e.code || e.name)) || "unknown"); }
+  };
+
+  /** The WhatsApp confirmation n8n sends. Its trouble never stops a booking: n8n then sends its own short text. */
+  const confirmationOf = async (clinicId, row, kind, code) => {
+    try { return await messageFor({ clinicId, row, kind, code }); } catch (e) { log.error("booking: no confirmation text", (e && (e.code || e.name)) || "unknown"); return ""; }
   };
 
   /** Every row of a query, in pages: Supabase returns at most 1,000 rows at a time. */
@@ -356,7 +362,7 @@ const createAppointmentService = ({
         // Real length, the person, and the calendars: calendar_id = where the event goes (empty = main).
         end_time: row.ends_at, duration_minutes: row.duration_minutes, staff_name: row.staff_name || "",
         calendar_id: row.calendar_id || "", main_calendar: main, ignore: await ignoreFor(clinicId, row),
-        appointment_id: row.id,
+        appointment_id: row.id, confirmation: await confirmationOf(clinicId, row, "booked"),
       }, clinicId);
       outcome = rules.bookOutcome(result);
     } catch (error) {
@@ -441,6 +447,7 @@ const createAppointmentService = ({
       result = await n8n.rescheduleAppointment({
         ...n8nPayload, end_time: hold.ends_at, calendar_id: row.calendar_id || "", appointment_id: row.id,
         main_calendar: await mainCalendar(clinicId), ignore: await ignoreFor(clinicId, hold),
+        confirmation: await confirmationOf(clinicId, hold, "moved", row.booking_code),
       }, clinicId);
       outcome = rules.rescheduleOutcome(result);
     } catch (e) {
@@ -870,7 +877,7 @@ const getAppointmentService = () => {
   if (!realService) {
     const db = require("../config/supabase");
     realService = createAppointmentService({
-      db, n8n: require("./n8nService"), notifyAdmins: (clinicId, row) => emailAdmins(db, clinicId, row),
+      db, n8n: require("./n8nService"), messageFor: require("./bookingMessageService").createBookingMessageService({ db }).messageFor, notifyAdmins: (clinicId, row) => emailAdmins(db, clinicId, row),
       // Asked for when needed, not at the top: the waiting list itself uses this service.
       onFreed: (clinicId, startsAt) => require("./waitingListService").getWaitingListService().timeFreed(clinicId, startsAt),
       onBooked: (clinicId, phone, date) => require("./waitingListService").getWaitingListService().customerBooked(clinicId, phone, date),

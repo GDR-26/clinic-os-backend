@@ -21,6 +21,7 @@
 
 const { REMINDER_COLUMNS, REMINDER_DEFAULTS, checkReminderUpdates } = require("./reminderService");
 const { CHAT_COLUMNS, CHAT_DEFAULTS, checkChatSettingUpdates } = require("./chatService");
+const { bookingAddress } = require("../utils/bookingAddress");
 
 // One list of business types. The type only pre-fills words; it never changes code paths.
 const BUSINESS_TYPES = {
@@ -327,8 +328,7 @@ const promptSafe = (v) => String(v == null ? "" : v).replace(/[\r\n\t]+/g, " ").
 
 // linkCode = the customer's personal code (bookingLinkService): the form fills in their name and number.
 const actionLink = (bookingUrl, action, linkCode = null) => {
-  const u = new URL(bookingUrl);
-  u.searchParams.set("action", action);
+  const u = bookingAddress(bookingUrl, action);
   if (linkCode) u.searchParams.set("c", linkCode);
   return u.toString();
 };

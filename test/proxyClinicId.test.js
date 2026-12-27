@@ -255,6 +255,7 @@ test("public /book sends clinic_id = N8N_CLINIC_ID, ignores browser clinic_id, k
     name: "Test", phone: "9876543210", booking_time: `${D1}T10:00:00+05:30`, service: "Cleaning", mail: "t@example.test", clinic_id: SMILE,
     end_time: new Date(Date.parse(`${D1}T10:30:00+05:30`)).toISOString(), duration_minutes: 30, staff_name: "", calendar_id: "", main_calendar: "", ignore: "",
     appointment_id: "00000000-0000-4000-8000-00000000000a",
+    confirmation: "", // this test's business has no WhatsApp number, so no message is written
   });
   assert.equal(db.audit[0].clinic_id, SMILE);
 });
