@@ -40,9 +40,12 @@ const knowledgeRoutes = require("./routes/knowledge");
 const reminderInternalRoutes = require("./routes/reminders");
 const chatInternalRoutes = require("./routes/chatInternal");
 const chatRoutes = require("./routes/chat");
+const publicBookingRoutes = require("./routes/publicBooking");
+const waitingListRoutes = require("./routes/waitingList");
 const { internalAuth } = require("./middleware/internalAuth");
 const { startKnowledgeWorkerIfEnabled } = require("./services/knowledgeWorker");
 const { startBookingCheckerIfEnabled } = require("./services/appointmentService");
+const { getWaitingListService } = require("./services/waitingListService");
 
 // Import auth middleware — protects routes that need login
 const { verifyToken } = require("./middleware/auth");
@@ -104,6 +107,7 @@ app.get("/health", (req, res) => {
 // PUBLIC ROUTES (no login required)
 // ─────────────────────────────────────────
 app.use("/api/auth", authRoutes); // Login, logout, reset password
+app.use("/api/public/:slug", publicBookingRoutes); // New booking form: the business comes from its public link name
 
 // ─────────────────────────────────────────
 // PROTECTED ROUTES (login required)
@@ -113,6 +117,7 @@ app.use("/api/users", verifyToken, userRoutes);                 // User manageme
 app.use("/api/clinic", verifyToken, clinicRoutes);              // Clinic settings
 app.use("/api/keys", verifyToken, apiKeyRoutes);                // API key management
 app.use("/api/proxy", proxyRoutes);                             // n8n webhook proxy (mixed auth)
+app.use("/api/waiting-list", verifyToken, waitingListRoutes);    // Waiting list (own business, admins and receptionists)
 app.use("/api/dashboard-data", dashboardRoutes);                // Secure proxy for n8n dashboard data (JWT check is inside the route itself)
 app.use("/api/audit", verifyToken, auditRoutes);                // Audit logs
 app.use("/api/internal/knowledge", knowledgeInternalRoutes);    // INTERNAL: knowledge search for n8n (API-key auth inside the route)
@@ -179,7 +184,8 @@ if (knowledgeWorker) {
 
 // Booking checker (multi-staff Part 2): every 5 minutes it settles bookings whose n8n outcome was
 // unknown, from evidence only (never frees a time on a guess). On unless RUN_BOOKING_CHECKER=false.
-startBookingCheckerIfEnabled();
+// The same clock looks after the waiting list (days still to check, old rows and links deleted).
+startBookingCheckerIfEnabled(process.env, { alsoRun: [() => getWaitingListService().round()] });
 
 
 module.exports = app;

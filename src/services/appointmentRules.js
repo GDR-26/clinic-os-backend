@@ -18,6 +18,9 @@ const { dayKey, localToInstant } = require("./bookingRulesService");
 
 const DEFAULT_DURATION = 30;          // minutes, when a service has no length set (same as before Part 2)
 const ACTIVE = ["pending", "booked"]; // rows that hold a time (the database rule uses the same list)
+// When reading free times, a visit already marked "attended" still holds its time until it ends: staff
+// often mark it when the customer walks in. A no-show, a cancelled or a failed booking frees its time.
+const HOLDS = [...ACTIVE, "attended"];
 
 const toMinutes = (t) => {
   const m = /^(\d{2}):(\d{2})$/.exec(String(t || ""));
@@ -58,15 +61,16 @@ const durationOf = (service) => {
  * No bookable person at all -> one shared lane (id = the business id) with the business hours: the
  * business books as it did before Part 2. Bookable people exist but none does this service -> [].
  * A service that isn't in Services & prices (serviceId null) can be done by "all services" people.
+ * serviceIds = several services in one visit: one person must do ALL of them.
  */
-const lanesFor = ({ clinicId, date, dayRanges, team = [], serviceId = null }) => {
+const lanesFor = ({ clinicId, date, dayRanges, team = [], serviceId = null, serviceIds = serviceId ? [serviceId] : [] }) => {
   const business = rangesOf(dayRanges);
   const bookable = team.filter((m) => m && m.bookable !== false);
   if (bookable.length === 0) {
     return [{ id: clinicId, memberId: null, name: null, calendarId: null, order: 0, ranges: business }];
   }
   return bookable
-    .filter((m) => m.all_services !== false || (serviceId && (m.service_ids || []).includes(serviceId)))
+    .filter((m) => m.all_services !== false || (serviceIds.length > 0 && serviceIds.every((id) => (m.service_ids || []).includes(id))))
     .filter((m) => !isOffOn(date, m.time_off))
     .map((m) => {
       const own = m.weekly_hours ? rangesOf(m.weekly_hours[dayKey(date)]) : business;
@@ -84,7 +88,7 @@ const overlapsBusy = (startMs, endMs, busy = []) => busy.some((b) => b.start < e
 const busyByLane = (rows = []) => {
   const out = {};
   for (const r of rows) {
-    if (!r || !ACTIVE.includes(r.status)) continue;
+    if (!r || !HOLDS.includes(r.status)) continue;
     (out[r.lane] = out[r.lane] || []).push({ start: Date.parse(r.starts_at), end: Date.parse(r.ends_at) });
   }
   return out;
@@ -127,7 +131,7 @@ const freeSlots = ({ slots = [], lanes = [], rows = [], duration = DEFAULT_DURAT
  */
 const orderLanes = (lanes, rows = []) => {
   const count = {};
-  for (const r of rows) if (r && ACTIVE.includes(r.status) && !r.hold_for) count[r.lane] = (count[r.lane] || 0) + 1;
+  for (const r of rows) if (r && HOLDS.includes(r.status) && !r.hold_for) count[r.lane] = (count[r.lane] || 0) + 1;
   return [...lanes].sort((a, b) => (count[a.id] || 0) - (count[b.id] || 0) || a.order - b.order
     || String(a.name || "").localeCompare(String(b.name || "")));
 };
@@ -244,8 +248,8 @@ const decideCancelCheck = ({ result }) => {
 };
 
 module.exports = {
-  DEFAULT_DURATION, ACTIVE,
-  rangesOf, intersect, isOffOn, durationOf, lanesFor, busyByLane, laneFree, freeSlots, orderLanes, slotMinute,
+  DEFAULT_DURATION, ACTIVE, HOLDS,
+  rangesOf, intersect, isOffOn, durationOf, lanesFor, busyByLane, busyFor, laneFree, freeSlots, orderLanes, slotMinute,
   bookOutcome, rescheduleOutcome, cancelOutcome,
   sheetStartMs, findRows, decideBookCheck, decideRescheduleCheck, decideCancelCheck, samePhone,
 };

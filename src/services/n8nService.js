@@ -174,6 +174,14 @@ const cancelAppointment = async (cancelData, clinicId) => {
   return callN8n("form-cancel", "POST", cancelData, {}, clinicId, { timeoutMs: BOOKING_TIMEOUT_MS });
 };
 
+/**
+ * changeAppointmentLength - moves the END of an event in Google Calendar (n8n "Change Appointment Length").
+ * Sends no message to the customer. Answers { status: "changed" } only when Google confirmed.
+ */
+const changeAppointmentLength = async (data, clinicId) => {
+  return callN8n("form-length", "POST", data, {}, clinicId, { timeoutMs: BOOKING_TIMEOUT_MS });
+};
+
 module.exports = {
   callN8n,
   getAvailableSlots,
@@ -181,6 +189,7 @@ module.exports = {
   findAppointment,
   rescheduleAppointment,
   cancelAppointment,
+  changeAppointmentLength,
   N8nClinicContextError,
   N8nTimeoutError,
   BOOKING_TIMEOUT_MS,

@@ -18,9 +18,18 @@ const ALLOWED_ORIGINS = [
   "https://smile-dental-appointment.netlify.app",       // Patient booking form
   "https://smile-dental-dash.netlify.app",             // Staff dashboard
   "http://localhost:3000",                             // Local development
+  "http://localhost:3001",                             // Booking form, local development
   "http://localhost:5173",                             // Vite dev server
   "http://localhost:8080",                             // Other local dev
 ];
+
+/**
+ * More websites from the Railway setting ALLOWED_ORIGINS_EXTRA (comma separated), so a new address for the
+ * booking form or the staff app needs no code change. Only complete https:// addresses count; "*" or a
+ * half address is ignored.
+ */
+const extraOrigins = (value = process.env.ALLOWED_ORIGINS_EXTRA) => String(value || "").split(",").map((s) => s.trim().replace(/\/$/, ""))
+  .filter((s) => /^https:\/\/[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(s)).map((s) => s.toLowerCase());
 
 const corsOptions = {
   // Check if the request origin is in our allowed list
@@ -30,7 +39,7 @@ const corsOptions = {
       return callback(null, true);
     }
 
-    if (ALLOWED_ORIGINS.includes(origin)) {
+    if (ALLOWED_ORIGINS.includes(origin) || extraOrigins().includes(origin.toLowerCase())) {
       // Origin is allowed
       callback(null, true);
     } else {
@@ -53,4 +62,4 @@ const corsOptions = {
   maxAge: 86400,
 };
 
-module.exports = { corsOptions, ALLOWED_ORIGINS };
+module.exports = { corsOptions, ALLOWED_ORIGINS, extraOrigins };

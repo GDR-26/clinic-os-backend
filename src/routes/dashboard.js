@@ -26,6 +26,26 @@ const supabase = require("../config/supabase");
 const { verifyToken } = require("../middleware/auth");
 const { enforceClinicIsolation } = require("../middleware/clinic");
 const { sendSuccess, sendError, sendServerError } = require("../utils/response");
+const { getAppointmentService } = require("../services/appointmentService");
+
+/**
+ * The Sheet doesn't know who a booking is with or how long it takes; our own records do. Adds staff_name,
+ * staff_id, starts_at, ends_at and duration_minutes to each row that has a record. If that fails, the
+ * list is still shown, without names.
+ */
+const withPeople = async (clinicId, records) => {
+  if (!Array.isArray(records)) return records;
+  try {
+    const details = await getAppointmentService().detailsByCode(clinicId);
+    return records.map((r) => {
+      const d = r && r.bookingId ? details.get(String(r.bookingId).trim().toUpperCase()) : null;
+      return d ? { ...r, staff_id: d.team_member_id, staff_name: d.staff_name, starts_at: d.starts_at, ends_at: d.ends_at, duration_minutes: d.duration_minutes } : r;
+    });
+  } catch (error) {
+    console.error("dashboard data: no names added", (error && (error.code || error.name)) || "unknown");
+    return records;
+  }
+};
 
 // GET /api/dashboard-data — fetch this clinic's live booking data via n8n
 router.get("/", verifyToken, enforceClinicIsolation, async (req, res) => {
@@ -63,7 +83,7 @@ router.get("/", verifyToken, enforceClinicIsolation, async (req, res) => {
       throw new Error(`n8n error (${n8nResponse.status}): ${errorText}`);
     }
 
-    const records = await n8nResponse.json();
+    const records = await withPeople(req.clinicId, await n8nResponse.json());
 
     sendSuccess(res, "Dashboard data retrieved", { records, configured: true });
   } catch (error) {
