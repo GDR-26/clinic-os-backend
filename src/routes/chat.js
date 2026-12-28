@@ -10,6 +10,9 @@ const router = express.Router();
 const { enforceClinicIsolation } = require("../middleware/clinic");
 const chat = require("../controllers/chatController");
 const staffChat = require("../controllers/staffChatController");
+const unanswered = require("../controllers/unansweredController");
+const { requireAdmin } = require("../middleware/role");
+const { knowledgeRateLimiter } = require("../config/rateLimit");
 
 router.use(enforceClinicIsolation);
 
@@ -20,5 +23,10 @@ router.post("/conversations/:id/take-over", staffChat.takeOver);      // staff t
 router.post("/conversations/:id/messages", staffChat.sendMessage);    // staff write to the customer
 router.get("/escalations", chat.listEscalations);                   // handovers
 router.post("/escalations/:id/resolve", chat.resolveEscalation);    // staff resolve -> AI back on
+
+// Questions the AI couldn't answer: admins only
+router.get("/questions", requireAdmin, unanswered.listQuestions);
+router.post("/questions/:id/check", requireAdmin, knowledgeRateLimiter, unanswered.checkQuestion); // search again
+router.put("/questions/:id", requireAdmin, unanswered.setQuestionStatus);                          // done, ignored, open
 
 module.exports = router;

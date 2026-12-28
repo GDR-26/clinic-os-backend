@@ -503,7 +503,8 @@ test("H20 routes: internal chat routes all need the internal key; app routes sit
   const { enforceClinicIsolation } = require("../src/middleware/clinic");
   assert.strictEqual(appRouter.stack[0].handle, enforceClinicIsolation);
   assert.deepStrictEqual(appRouter.stack.slice(1).map((l) => `${Object.keys(l.route.methods)[0]} ${l.route.path}`),
-    ["get /summary", "get /conversations", "get /conversations/:id/messages", "post /conversations/:id/take-over", "post /conversations/:id/messages", "get /escalations", "post /escalations/:id/resolve"]);
+    ["get /summary", "get /conversations", "get /conversations/:id/messages", "post /conversations/:id/take-over", "post /conversations/:id/messages", "get /escalations", "post /escalations/:id/resolve",
+      "get /questions", "post /questions/:id/check", "put /questions/:id"]);
   const src = require("node:fs").readFileSync(path.join(__dirname, "..", "src", "index.js"), "utf8");
   assert.ok(src.indexOf('app.use("/api/internal/chat", internalAuth, express.json({ limit: "64kb" }))') < src.indexOf('app.use(express.json({ limit: "10kb" }))'),
     "the larger body limit is mounted before the global 10kb parser, key checked first");
