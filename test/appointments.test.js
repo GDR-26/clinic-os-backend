@@ -165,6 +165,7 @@ const silent = { error() {}, warn() {}, log() {} };
 const svc = createAppointmentService({
   db, n8n: fakeN8n, now: () => new Date(clock), log: silent,
   notifyAdmins: async (clinicId, row) => { alerts.push({ clinicId, id: row.id }); return true; },
+  messageFor: async (x) => `${x.kind}|${x.code || ""}|${x.row.service_name}|${x.row.duration_minutes}|${x.row.starts_at}`,
 });
 
 const resetN8n = () => {
@@ -475,6 +476,12 @@ test("R1 reschedule confirmed: the booking moves, the hold goes, the old time is
   assert.strictEqual(rowsOf((r) => r.hold_for).length, 0);
   assert.strictEqual(await free("10:00"), true);
   assert.strictEqual(await free("12:00"), false);
+});
+
+test("R1b reschedule hands n8n the WhatsApp message with the NEW time and the same Booking ID", async () => {
+  const row = await booked();
+  await move(row, "12:00");
+  assert.strictEqual(calls[0].body.confirmation, `moved|${row.booking_code}|Cleaning|30|${iso("12:00")}`);
 });
 
 test("R2 reschedule TIMEOUT: no revert. The booking keeps its old time, the new time is held too, customer told 'still confirming'", async () => {

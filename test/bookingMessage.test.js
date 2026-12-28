@@ -23,7 +23,7 @@ test("M1 the message: what, who, when in the business's own time, where, phone, 
   const c = card();
   assert.strictEqual(textOf(c), ["✅ *You're booked*", "", "🦷 For: *Check-Up* (30 min)", "👤 With: Dr.Reddy", "📅 When: *Tue 29 Dec, 9:30 AM*",
     "📍 Where: Smile Dental Clinic, 12 Test Road, Hyderabad", "📞 Call: +91 40 1234 5678", "", `🆔 Booking ID: ${CODE_PLACE}`,
-    "You need it to change or cancel. To copy it, press and hold the next message."].join("\n"));
+    "You need it to change or cancel. To copy it, press and hold this message."].join("\n"));
   assert.deepStrictEqual(c.interactive.action, { name: "cta_url", parameters: { display_text: "Directions", url: "https://maps.app.goo.gl/x1" } });
   assert.ok(!/book (a |an)?(new|another)/i.test(textOf(c)));
   assert.match(textOf(card({ settings: { timezone: "Asia/Dubai" } })), /When: \*Tue 29 Dec, 8:00 AM\*/);

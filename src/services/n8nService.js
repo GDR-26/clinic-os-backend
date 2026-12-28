@@ -61,6 +61,7 @@ const CLINIC_KEYS = ["clinic_id", "clinicId"];
 // Booking, reschedule and cancel stop waiting after this long. The outcome is then UNKNOWN (n8n may
 // still finish): callers keep the time held and the booking checker settles it later.
 const BOOKING_TIMEOUT_MS = 30000;
+const STAFF_MESSAGE_TIMEOUT_MS = 20000;
 
 /** Thrown when n8n did not answer in time. The work may or may not have been done. */
 class N8nTimeoutError extends Error {
@@ -182,8 +183,17 @@ const changeAppointmentLength = async (data, clinicId) => {
   return callN8n("form-length", "POST", data, {}, clinicId, { timeoutMs: BOOKING_TIMEOUT_MS });
 };
 
+/**
+ * sendStaffMessage - one WhatsApp text written by staff (n8n "Send Staff Message" holds the WhatsApp key).
+ * Answers { status: "sent", wa_message_id } | { status: "refused", code } | { status: "unknown" }.
+ */
+const sendStaffMessage = async (data, clinicId) => {
+  return callN8n("staff-message", "POST", data, {}, clinicId, { timeoutMs: STAFF_MESSAGE_TIMEOUT_MS });
+};
+
 module.exports = {
   callN8n,
+  sendStaffMessage,
   getAvailableSlots,
   bookAppointment,
   findAppointment,

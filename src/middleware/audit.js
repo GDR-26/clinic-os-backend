@@ -75,6 +75,7 @@ const AUDIT_ACTIONS = {
   
   // AI Receptionist
   CHAT_HANDOVER_RESOLVED: "chat.handover_resolved",
+  CHAT_TAKEN_OVER: "chat.taken_over", // a staff member answers this customer; the AI is silent
 };
 
 

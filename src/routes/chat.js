@@ -9,12 +9,15 @@ const express = require("express");
 const router = express.Router();
 const { enforceClinicIsolation } = require("../middleware/clinic");
 const chat = require("../controllers/chatController");
+const staffChat = require("../controllers/staffChatController");
 
 router.use(enforceClinicIsolation);
 
 router.get("/summary", chat.summary);                               // open handovers (menu badge)
 router.get("/conversations", chat.listConversations);               // chat list
 router.get("/conversations/:id/messages", chat.listMessages);       // one chat
+router.post("/conversations/:id/take-over", staffChat.takeOver);      // staff take the chat -> AI silent
+router.post("/conversations/:id/messages", staffChat.sendMessage);    // staff write to the customer
 router.get("/escalations", chat.listEscalations);                   // handovers
 router.post("/escalations/:id/resolve", chat.resolveEscalation);    // staff resolve -> AI back on
 

@@ -87,6 +87,18 @@ const db = {
       t.chat_escalations.push(row);
       return { data: { status: "created", escalation_id: row.id, type: row.type, auto_resume_at: row.auto_resume_at, closed_expired: 0 }, error: null };
     }
+    if (name === "take_over_chat") { // same contract as the SQL function (its rules are tested in SQL)
+      const chat = t.chat_conversations.find((c) => c.id === args.p_conversation_id && c.clinic_id === args.p_clinic_id);
+      if (!chat) return { data: null, error: { code: "P0002", message: "conversation_not_found" } };
+      let row = t.chat_escalations.find((e) => e.conversation_id === chat.id && e.status === "open");
+      if (row && row.taken_by && row.taken_by !== args.p_user_id && !args.p_force) return { data: { status: "taken", escalation_id: row.id, taken_by: row.taken_by }, error: null };
+      const now = new Date().toISOString();
+      if (!row) { row = { id: uid(), clinic_id: args.p_clinic_id, conversation_id: chat.id, type: "staff_takeover", reason: "Taken over by staff", status: "open", created_at: now, alert_count: 1, last_alert_at: now }; t.chat_escalations.push(row); }
+      const previous = row.taken_by || null;
+      Object.assign(row, { taken_by: args.p_user_id, taken_at: now, auto_resume_at: null });
+      chat.ai_error_at = null;
+      return { data: { status: "mine", escalation_id: row.id, previous }, error: null };
+    }
     if (name === "purge_old_chat_data") return { data: { resumed: 0, messages: 0, conversations: 0, escalations: 0, knowledge_gaps: 0 }, error: null };
     return { data: null, error: { code: "42883" } };
   },
@@ -97,7 +109,10 @@ const db = {
       const x = val(row, c);
       if (kind === "eq") return typeof x === "string" && typeof v === "string" ? x.toLowerCase() === v.toLowerCase() : x === v;
       if (kind === "in") return v.includes(x);
-      if (kind === "lt") return x < v;
+      if (kind === "lt") return x !== null && x !== undefined && x < v;
+      if (kind === "gte") return x >= v;
+      if (kind === "lte") return x <= v;
+      if (kind === "notnull") return x !== null && x !== undefined;
       if (kind === "is") return v === null ? x === null || x === undefined : x === v;
       if (kind === "like") return typeof x === "string" && x.includes(v.replace(/%/g, ""));
       if (kind === "ilike") return typeof x === "string" && x.toLowerCase().includes(v.replace(/%/g, "").toLowerCase());
@@ -117,6 +132,8 @@ const db = {
         if (table === "chat_escalations") return { rows: [], error: { code: "42501" } }; // like the live grants: no direct insert
         if (table === "chat_messages" && q.payload.wa_message_id
           && rows0.some((r) => r.clinic_id === q.payload.clinic_id && r.wa_message_id === q.payload.wa_message_id)) return { rows: [], error: { code: "23505" } };
+        if (table === "chat_messages" && q.payload.client_key
+          && rows0.some((r) => r.conversation_id === q.payload.conversation_id && r.client_key === q.payload.client_key)) return { rows: [], error: { code: "23505" } };
         const row = { id: uid(), created_at: new Date().toISOString(), ...q.payload };
         rows0.push(row);
         return { rows: [row] };
@@ -141,6 +158,9 @@ const db = {
       in(c, v) { q.filters.push(["in", c, v]); return chain; },
       lt(c, v) { q.filters.push(["lt", c, v]); return chain; },
       is(c, v) { q.filters.push(["is", c, v]); return chain; },  
+      gte(c, v) { q.filters.push(["gte", c, v]); return chain; },
+      lte(c, v) { q.filters.push(["lte", c, v]); return chain; },
+      not(c, op, v) { assert.ok(op === "is" && v === null); q.filters.push(["notnull", c]); return chain; },
       like(c, v) { q.filters.push(["like", c, v]); return chain; },
       ilike(c, v) { q.filters.push(["ilike", c, v]); return chain; },
       order(c, o = {}) { q.order = c; q.asc = o.ascending !== false; return chain; },
@@ -180,7 +200,16 @@ const emails = [];
 let emailFails = false;
 require.cache[emailPath].exports = { ...realEmail, sendEmail: async (m) => { if (emailFails) throw new Error("webhook down"); emails.push(m); return {}; } };
 
+const n8nPath = path.join(__dirname, "..", "src", "services", "n8nService.js");
+const realN8n = require(n8nPath);
+const sends = [];
+let sendAnswer = null; // what the fake "Send Staff Message" workflow answers (a function may throw)
+require.cache[n8nPath].exports = { ...realN8n, sendStaffMessage: async (d, clinicId) => { sends.push({ ...d, clinicId }); return sendAnswer(d); } };
+
 const svc = require("../src/services/chatService");
+const staffSvc = require("../src/services/staffChatService");
+const sctl = require("../src/controllers/staffChatController");
+const bctl = require("../src/controllers/businessSettingsController");
 const ctl = require("../src/controllers/chatController");
 const settingsSvc = require("../src/services/businessSettingsService");
 
@@ -197,7 +226,7 @@ const staff = ({ clinicId = A, role = "admin", userId = ADMIN_A, body = {}, para
 const call = async (fn, r) => { const res = fakeRes(); await fn(r, res); return res; };
 const msgIn = (extra = {}) => internal({ clinic_id: A, customer_phone: "+91 98765 43210", customer_name: "Ravi", body: "Do you have parking?", wa_message_id: `wamid.${++seq}`, ...extra });
 
-test.beforeEach(() => { db.reset(); audits.length = 0; emails.length = 0; emailFails = false; });
+test.beforeEach(() => { db.reset(); audits.length = 0; emails.length = 0; emailFails = false; sends.length = 0; sendAnswer = () => ({ status: "sent", wa_message_id: "wamid.out1" }); });
 
 // ── rules (no database) ──
 
@@ -469,12 +498,12 @@ test("H20 routes: internal chat routes all need the internal key; app routes sit
   const internalRouter = require("../src/routes/chatInternal");
   const { internalAuth } = require("../src/middleware/internalAuth");
   const paths = internalRouter.stack.map((l) => [l.route.path, l.route.stack[0].handle === internalAuth]);
-  assert.deepStrictEqual(paths, [["/message-in", true], ["/message-out", true], ["/escalate", true], ["/housekeeping", true]]);
+  assert.deepStrictEqual(paths, [["/message-in", true], ["/message-out", true], ["/escalate", true], ["/may-reply", true], ["/ai-error", true], ["/housekeeping", true]]);
   const appRouter = require("../src/routes/chat");
   const { enforceClinicIsolation } = require("../src/middleware/clinic");
   assert.strictEqual(appRouter.stack[0].handle, enforceClinicIsolation);
   assert.deepStrictEqual(appRouter.stack.slice(1).map((l) => `${Object.keys(l.route.methods)[0]} ${l.route.path}`),
-    ["get /summary", "get /conversations", "get /conversations/:id/messages", "get /escalations", "post /escalations/:id/resolve"]);
+    ["get /summary", "get /conversations", "get /conversations/:id/messages", "post /conversations/:id/take-over", "post /conversations/:id/messages", "get /escalations", "post /escalations/:id/resolve"]);
   const src = require("node:fs").readFileSync(path.join(__dirname, "..", "src", "index.js"), "utf8");
   assert.ok(src.indexOf('app.use("/api/internal/chat", internalAuth, express.json({ limit: "64kb" }))') < src.indexOf('app.use(express.json({ limit: "10kb" }))'),
     "the larger body limit is mounted before the global 10kb parser, key checked first");
@@ -634,4 +663,188 @@ test("H28 resolved list shows WHO resolved it: own business staff name only, nev
   assert.ok(!JSON.stringify(list).includes(RECEPTION_A), "no user ids in the list");
   const open = (await call(ctl.listEscalations, staff())).body.data.escalations;
   assert.ok(open.every((x) => x.resolved_by_name === null));
+});
+
+// ── staff take over a chat (staffChatController.js) ──
+
+const KEY1 = "c0000000-0000-4000-8000-000000000001";
+const KEY2 = "c0000000-0000-4000-8000-000000000002";
+const DOCTOR_A = "a0000000-0000-4000-8000-000000000003";
+const reception = (extra = {}) => staff({ role: "receptionist", userId: RECEPTION_A, ...extra });
+const chatForStaff = async () => {
+  db.tables.clinics.find((c) => c.id === A).whatsapp_phone_number_id = "1000000001";
+  db.tables.users.find((u) => u.id === RECEPTION_A).full_name = "Priya Desk";
+  db.tables.users.find((u) => u.id === ADMIN_A).full_name = "Owner A";
+  return (await call(ctl.messageIn, msgIn())).body.data.conversation_id;
+};
+const take = (id, who = reception, body = {}) => call(sctl.takeOver, who({ params: { id }, body }));
+const write = (id, body = {}, who = reception) => call(sctl.sendMessage, who({ params: { id }, body: { body: "Hello, this is Priya", client_key: KEY1, ...body } }));
+const staffMsgs = (id) => db.tables.chat_messages.filter((m) => m.conversation_id === id && m.sender === "staff");
+
+test("T1 rules: 24-hour window, text checks, what an n8n answer proves, stuck sends", () => {
+  const now = Date.parse("2026-12-28T12:00:00Z");
+  const h = (n) => new Date(now - n * 3600e3).toISOString();
+  assert.strictEqual(staffSvc.replyWindow(h(23.9), now).open, true);
+  assert.strictEqual(staffSvc.replyWindow(h(23.99), now).open, false, "stops a minute early");
+  assert.strictEqual(staffSvc.replyWindow(h(24), now).open, false);
+  assert.deepStrictEqual(staffSvc.replyWindow(null, now), { open: false, until: null });
+  assert.ok(staffSvc.checkStaffMessage({ body: "x".repeat(4000), client_key: KEY1 }).value);
+  for (const bad of [{}, { body: " ", client_key: KEY1 }, { body: 5, client_key: KEY1 }, { body: "x".repeat(4001), client_key: KEY1 }, { body: "hi" }, { body: "hi", client_key: "1" }]) {
+    assert.ok(staffSvc.checkStaffMessage(bad).error);
+  }
+  assert.strictEqual(staffSvc.sendOutcome({ status: "sent", wa_message_id: "w" }), "sent");
+  assert.strictEqual(staffSvc.sendOutcome({ status: "refused", code: 131047 }), "failed");
+  for (const odd of [null, {}, "ok", { status: "sent" }, { status: "unknown" }, { message: "Workflow was started" }]) assert.strictEqual(staffSvc.sendOutcome(odd), "unknown");
+  assert.strictEqual(staffSvc.shownDelivery({ delivery: "sending", created_at: h(0.001) }, now), "sending");
+  assert.strictEqual(staffSvc.shownDelivery({ delivery: "sending", created_at: h(1) }, now), "unknown");
+});
+
+test("T2 take over: receptionist gets the chat, the AI is paused, audit; doctor, super admin, other business and bad ids refused", async () => {
+  const id = await chatForStaff();
+  assert.strictEqual((await take(id)).statusCode, 200);
+  assert.deepStrictEqual([audits[0].action, audits[0].userId, audits[0].clinicId], ["chat.taken_over", RECEPTION_A, A]);
+  const next = await call(ctl.messageIn, msgIn({ body: "hello?" }));
+  assert.strictEqual(next.body.data.ai_paused, true);
+  assert.strictEqual(next.body.data.waiting_reply, null, "no 'chat is paused' text while a person is writing");
+  assert.strictEqual((await take(id, (x) => staff({ role: "doctor", userId: DOCTOR_A, ...x }))).statusCode, 403);
+  assert.strictEqual((await take(id, (x) => staff({ superAdmin: true, query: { clinicId: A }, ...x }))).statusCode, 403);
+  assert.strictEqual((await take(CHAT_B)).statusCode, 404);
+  assert.strictEqual((await take("1")).statusCode, 400);
+  assert.strictEqual(db.tables.chat_escalations.length, 1);
+});
+
+test("T3 a colleague has it: 409 with the name (no id), force moves it and is in the audit", async () => {
+  const id = await chatForStaff();
+  await take(id);
+  const second = await take(id, staff);
+  assert.strictEqual(second.statusCode, 409);
+  assert.deepStrictEqual(second.body.errors, { reason: "taken", name: "Priya Desk" });
+  assert.strictEqual((await take(id, staff, { force: "true" })).statusCode, 409, "only a real true forces");
+  assert.strictEqual((await take(id, staff, { force: true })).statusCode, 200);
+  assert.strictEqual(audits.at(-1).details.from_user, RECEPTION_A);
+  assert.strictEqual((await write(id)).statusCode, 409, "the first person can't write any more");
+  assert.strictEqual(sends.length, 0);
+});
+
+test("T4 send: number and sender id come from the database, saved as sent with the staff name, no user ids shown", async () => {
+  const id = await chatForStaff();
+  await take(id);
+  const r = await write(id, { to: "910000000000", customer_phone: "910000000000", phone_number_id: "9" });
+  assert.strictEqual(r.statusCode, 200);
+  assert.deepStrictEqual(sends, [{ to: "919876543210", text: "Hello, this is Priya", phone_number_id: "1000000001", clinicId: A }]);
+  assert.deepStrictEqual([r.body.data.message.delivery, r.body.data.message.staff_name], ["sent", "Priya Desk"]);
+  const row = staffMsgs(id)[0];
+  assert.deepStrictEqual([row.delivery, row.wa_message_id, row.staff_user_id, row.clinic_id], ["sent", "wamid.out1", RECEPTION_A, A]);
+  const page = await call(ctl.listMessages, staff({ params: { id } }));
+  const shown = page.body.data.messages.find((m) => m.sender === "staff");
+  assert.deepStrictEqual([shown.delivery, shown.staff_name], ["sent", "Priya Desk"]);
+  const c = page.body.data.conversation;
+  assert.deepStrictEqual([c.can_write, c.reply_open, c.handover.taken, c.handover.taken_by_me, c.handover.taken_by_name], [true, true, true, false, "Priya Desk"]);
+  assert.ok(!JSON.stringify([page.body, r.body]).includes(RECEPTION_A), "no user ids");
+});
+
+test("T5 double click = one WhatsApp message; a new key = a new message", async () => {
+  const id = await chatForStaff();
+  await take(id);
+  const [a, b] = await Promise.all([write(id), write(id)]);
+  assert.deepStrictEqual([a.statusCode, b.statusCode, sends.length, staffMsgs(id).length], [200, 200, 1, 1]);
+  assert.strictEqual(a.body.data.message.id, b.body.data.message.id);
+  await write(id, { client_key: KEY2 });
+  assert.strictEqual(sends.length, 2);
+});
+
+test("T6 refused = not sent; timeout = not confirmed, never called sent or failed, never sent again", async () => {
+  const id = await chatForStaff();
+  await take(id);
+  sendAnswer = () => ({ status: "refused", code: 131047 });
+  assert.strictEqual((await write(id)).body.data.message.delivery, "failed");
+  sendAnswer = () => { throw new Error("timeout"); };
+  assert.strictEqual((await write(id, { client_key: KEY2 })).body.data.message.delivery, "unknown");
+  assert.strictEqual((await write(id, { client_key: KEY2 })).body.data.message.delivery, "unknown");
+  assert.strictEqual(sends.length, 2);
+});
+
+test("T7 no send without taking over, after 24 hours, without WhatsApp, for doctors or another business", async () => {
+  const id = await chatForStaff();
+  assert.strictEqual((await write(id)).body.errors.reason, "not_yours");
+  await take(id);
+  assert.strictEqual((await write(id, {}, (x) => staff({ role: "doctor", userId: DOCTOR_A, ...x }))).statusCode, 403);
+  assert.strictEqual((await write(CHAT_B)).statusCode, 404);
+  assert.strictEqual((await write(id, { body: "" })).statusCode, 400);
+  const incoming = db.tables.chat_messages.find((m) => m.conversation_id === id && m.direction === "in");
+  incoming.created_at = hoursAgo(25);
+  assert.strictEqual((await write(id)).body.errors.reason, "window_closed");
+  incoming.created_at = hoursAgo(1);
+  db.tables.clinics.find((c) => c.id === A).whatsapp_phone_number_id = null;
+  assert.strictEqual((await write(id)).body.errors.reason, "not_connected");
+  assert.deepStrictEqual([sends.length, staffMsgs(id).length], [0, 0]);
+});
+
+test("T8 give back: a doctor can't end a chat a colleague handles; the receptionist can and the AI is back", async () => {
+  const id = await chatForStaff();
+  const esc = (await take(id)).body.data.escalation_id;
+  assert.strictEqual((await call(ctl.resolveEscalation, staff({ role: "doctor", userId: DOCTOR_A, params: { id: esc } }))).statusCode, 409);
+  assert.strictEqual((await call(ctl.resolveEscalation, reception({ params: { id: esc } }))).statusCode, 200);
+  assert.strictEqual((await call(ctl.messageIn, msgIn())).body.data.ai_paused, false);
+  assert.strictEqual((await write(id)).body.errors.reason, "not_yours");
+});
+
+test("T9 may-reply: only a chat taken by staff stops the AI's answer, not the AI's own handover", async () => {
+  const id = await chatForStaff();
+  const ask = async (extra = {}) => call(sctl.mayReply, internal({ clinic_id: A, conversation_id: id, ...extra }));
+  assert.strictEqual((await ask()).body.data.may_reply, true);
+  await call(ctl.escalate, internal({ clinic_id: A, conversation_id: id, type: "asked_for_person", reason: "Wants a person" }));
+  assert.strictEqual((await ask()).body.data.may_reply, true);
+  await take(id);
+  assert.strictEqual((await ask()).body.data.may_reply, false);
+  assert.strictEqual((await ask({ conversation_id: CHAT_B })).statusCode, 404);
+  assert.strictEqual((await ask({ clinic_id: S })).statusCode, 403);
+});
+
+test("T10 AI error: chat marked, sorry text saved, one email an hour per business, cleared by an AI answer", async () => {
+  const id = await chatForStaff();
+  const err = () => call(sctl.aiError, internal({ clinic_id: A, conversation_id: id, body: "Sorry, a little trouble" }));
+  assert.strictEqual((await err()).body.data.alert_sent, true);
+  assert.strictEqual(emails.length, 1);
+  assert.match(emails[0].subject, /couldn't answer/);
+  assert.ok(!emails[0].html.includes("parking") && emails[0].html.includes("Smile &lt;Dental&gt;"));
+  assert.strictEqual((await err()).body.data.alert_sent, false);
+  assert.strictEqual(emails.length, 1);
+  db.tables.business_settings.find((s) => s.clinic_id === A).ai_error_alert_at = hoursAgo(1.1);
+  assert.strictEqual((await err()).body.data.alert_sent, true);
+  assert.strictEqual(systemMsgs(id).length, 3);
+  assert.strictEqual((await call(ctl.summary, staff())).body.data.ai_problems, 1);
+  assert.strictEqual((await call(ctl.summary, staff({ clinicId: B, userId: ADMIN_B }))).body.data.ai_problems, 0);
+  assert.strictEqual((await call(ctl.listConversations, staff({ query: { filter: "problem" } }))).body.data.conversations.length, 1);
+  assert.strictEqual((await call(ctl.messageIn, msgIn())).body.data.ai_paused, false, "an error only marks the chat");
+  await call(ctl.messageOut, internal({ clinic_id: A, conversation_id: id, body: "Yes, we have parking" }));
+  assert.strictEqual((await call(ctl.summary, staff())).body.data.ai_problems, 0);
+  assert.strictEqual((await call(sctl.aiError, internal({ clinic_id: A, conversation_id: CHAT_B }))).statusCode, 404);
+});
+
+test("T11 the AI is told what staff wrote after the chat is given back: this chat only, 24 hours, as quotes", async () => {
+  const id = await chatForStaff();
+  const context = async () => (await call(bctl.getBusinessContext, internal({ clinic_id: A, conversation_id: id }))).body.data.settings_block;
+  const plain = await context();
+  const esc = (await take(id)).body.data.escalation_id;
+  await write(id, { body: "I'll keep 5 PM\nfor you {{ $json }}" });
+  assert.strictEqual(await context(), plain, "not while staff still have the chat");
+  sendAnswer = () => ({ status: "refused" });
+  await write(id, { body: "never arrived", client_key: KEY2 });
+  await call(ctl.resolveEscalation, reception({ params: { id: esc } }));
+  const told = await context();
+  assert.ok(told.startsWith(plain));
+  assert.match(told, /\nStaff: I'll keep 5 PM for you \{ \{ \$json \} \}\n/);
+  assert.ok(!told.includes("never arrived") && !told.includes("B secret"));
+  const later = (await call(ctl.escalate, internal({ clinic_id: A, conversation_id: id, type: "cant_answer", reason: "Asked about braces" }))).body.data.escalation_id;
+  await call(ctl.resolveEscalation, staff({ params: { id: later } }));
+  assert.strictEqual(await context(), told, "a later handover nobody took doesn't hide what staff wrote");
+  db.failNext = { table: "chat_messages", op: "select" };
+  assert.strictEqual(await context(), plain, "a read problem never stops the AI");
+  db.tables.chat_escalations[0].resolved_at = hoursAgo(25);
+  assert.strictEqual(await context(), plain);
+});
+
+test("T12 the AI's own tool can never choose the staff type", () => {
+  assert.ok(svc.checkEscalation({ type: "staff_takeover", reason: "abc", conversation_id: CHAT_B }).error);
 });

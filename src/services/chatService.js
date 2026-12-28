@@ -103,6 +103,8 @@ const ESCALATION_TYPES = {
   complaint: "Complaint",
   urgent_safety: "Urgent or safety",
 };
+// Shown in the app and emails. "staff_takeover" is made by staff only: the AI's tool can't choose it.
+const TYPE_LABELS = { ...ESCALATION_TYPES, staff_takeover: "Taken over by staff" };
 const SERIOUS = ["complaint", "urgent_safety"];
 
 /** The AI's handover tool call: { value: { type, reason } } or { error }. The AI picks type and reason, never the business or chat. */
@@ -204,6 +206,7 @@ module.exports = {
   checkIncoming,
   checkOutgoing,
   ESCALATION_TYPES,
+  TYPE_LABELS,
   SERIOUS,
   checkEscalation, 
   handoverReply,
