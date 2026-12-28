@@ -435,4 +435,5 @@ module.exports = {
   checkClosedDate,
   formatHours,
   buildBusinessContext,
+  promptSafe,
 };

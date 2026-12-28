@@ -15,6 +15,7 @@
  *   GET  /api/chat/conversations/:id/messages    one chat (?before=)
  *   GET  /api/chat/escalations                   handovers (?status=open|resolved)
  *   POST /api/chat/escalations/:id/resolve       staff resolve { note } -> the AI is back on
+ *   (staff taking over and answering: src/controllers/staffChatController.js)
  *
  * WHY THIS FILE EXISTS:
  * Until now chats were stored nowhere and the AI could not hand a customer to a person.
@@ -33,8 +34,9 @@ const { createAuditLog, AUDIT_ACTIONS, getClientIp } = require("../middleware/au
 const { sendEmail, escapeHtml } = require("../services/emailService");
 const {
   isUuid, checkIncoming, checkOutgoing, checkEscalation, handoverReply, reminderDue, waitingReply, waitingReplyDue, wroteAgainDue,
-  ESCALATION_TYPES, MAX_ALERTS, displayPhone,
+  TYPE_LABELS, MAX_ALERTS, displayPhone,
 } = require("../services/chatService");
+const { canWrite, replyWindow, shownDelivery } = require("../services/staffChatService");
 
 const fail = (res, where, error) => {
   // Log only a short code: never chat text, phone numbers or names.
@@ -129,7 +131,7 @@ const replyContacts = async (clinicId) => {
 const whileWaiting = async (clinic, conversationId) => {
   try {
     const { data: rows, error } = await supabase.from("chat_escalations")
-      .select("id, conversation_id, type, reason, status, created_at, auto_resume_at, last_alert_at, alert_count")
+      .select("id, conversation_id, type, reason, status, created_at, auto_resume_at, last_alert_at, alert_count, taken_at")
       .eq("clinic_id", clinic.id).eq("conversation_id", conversationId).eq("status", "open")
       .order("created_at", { ascending: false }).limit(1);
     if (error) throw error;
@@ -147,6 +149,8 @@ const whileWaiting = async (clinic, conversationId) => {
         await sendAlert({ clinicId: clinic.id, businessName: clinic.name, esc, reminder: false, wroteAgain: true });
       }
     }
+
+    if (esc.taken_at) return null; // a staff member is writing with them: no "your chat is paused" text
 
     // Customer text: at most once per 3 hours.
     const { data: last, error: lastError } = await supabase.from("chat_messages")
@@ -183,7 +187,7 @@ const messageOut = async (req, res) => {
     });
     if (error) throw error;
     const { error: touchError } = await supabase.from("chat_conversations")
-      .update({ last_message_at: now, updated_at: now }).eq("id", value.conversation_id).eq("clinic_id", clinic.id);
+      .update({ last_message_at: now, updated_at: now, ...(value.sender === "ai" ? { ai_error_at: null } : {}) }).eq("id", value.conversation_id).eq("clinic_id", clinic.id);
     if (touchError) throw touchError;
     return sendSuccess(res, "Reply saved", { conversation_id: value.conversation_id });
   } catch (error) {
@@ -200,7 +204,7 @@ const adminEmails = async (clinicId) => {
 
 /** The staff email. Everything from the database or the AI is escaped. No chat text is included. */
 const alertEmail = ({ businessName, esc, chat, reminder, wroteAgain = false }) => {
-  const label = ESCALATION_TYPES[esc.type] || "Handover";
+  const label = TYPE_LABELS[esc.type] || "Handover";
   const who = chat ? [chat.customer_name, displayPhone(chat.customer_phone)].filter(Boolean).join(", ") : "a customer";
   const since = new Date(esc.created_at).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "medium", timeStyle: "short" });
   const prefix = wroteAgain ? "Customer wrote again: " : reminder ? "Reminder: " : "";
@@ -210,28 +214,47 @@ const alertEmail = ({ businessName, esc, chat, reminder, wroteAgain = false }) =
       <h2 style="color: #1a1a2e;">${wroteAgain ? "Wrote again while waiting: " : reminder ? "Still waiting: " : ""}${escapeHtml(label)}</h2>
       <p>A WhatsApp customer of <strong>${escapeHtml(businessName)}</strong> needs a person.${wroteAgain ? " They sent a new message while waiting. Read it in the app." : ""}</p>
       <p><strong>Customer:</strong> ${escapeHtml(who)}<br>
-         <strong>Reason (written by the AI):</strong> ${escapeHtml(esc.reason)}<br>
+         <strong>${esc.type === "staff_takeover" ? "What happened" : "Reason (written by the AI)"}:</strong> ${escapeHtml(esc.reason)}<br>
          <strong>Since:</strong> ${escapeHtml(since)} (IST)</p>
       <p>${esc.auto_resume_at ? "The AI will start replying to this customer again automatically if nobody resolves it." : "The AI stays silent for this customer until a staff member resolves the handover."}</p>
-      <p>Open the Replyo app, go to <strong>AI Receptionist</strong>, contact the customer, then press <strong>Resolve</strong>.</p>
+      <p>Open the Replyo app, go to <strong>AI Receptionist</strong>, answer the customer, then give the chat back to the AI.</p>
     </div>`;
   return { subject, html };
 }; 
 
+/** One email per admin (the n8n email workflow sends to a single address). Returns how many went out. */
+const emailEachAdmin = async (clinicId, { subject, html }) => {
+  let delivered = 0;
+  for (const address of await adminEmails(clinicId)) {
+    try { await sendEmail({ to: address, subject, html }); delivered += 1; } catch (e) { console.error("chat alert: one email failed", (e && e.name) || "unknown"); }
+  }
+  return delivered;
+};
+
+const emailAdmins = {
+  /** The AI couldn't answer a customer. No chat text in the email. */
+  aiProblem: async (clinic, chat) => {
+    const who = [chat.customer_name, displayPhone(chat.customer_phone)].filter(Boolean).join(", ");
+    return (await emailEachAdmin(clinic.id, {
+      subject: `The AI couldn't answer a WhatsApp customer - ${clinic.name}`.replace(/[\r\n]+/g, " ").slice(0, 150),
+      html: `
+    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+      <h2 style="color: #1a1a2e;">The AI had a problem</h2>
+      <p>It couldn't answer a WhatsApp customer of <strong>${escapeHtml(clinic.name)}</strong>: ${escapeHtml(who)}.</p>
+      <p>It tries again when they write their next message. To answer them yourself, open the Replyo app, go to <strong>AI Receptionist</strong>, open the chats marked <strong>AI problem</strong> and press <strong>Take over</strong>.</p>
+      <p>You get this email at most once an hour, so other customers may be affected too.</p>
+    </div>`,
+    })) > 0;
+  },
+};
+
 /** Email the admins and record it on the handover. Never throws: a failed email must not break the handover. */
 const sendAlert = async ({ clinicId, businessName, esc, reminder, wroteAgain = false }) => {
   try {
-    const to = await adminEmails(clinicId);
-    if (to.length === 0) return false;
     const { data: chat } = await supabase.from("chat_conversations")
       .select("customer_name, customer_phone").eq("id", esc.conversation_id).eq("clinic_id", clinicId).maybeSingle();
     const { subject, html } = alertEmail({ businessName, esc, chat, reminder, wroteAgain });
-    // One email per admin (the n8n email workflow sends to a single address).
-    let delivered = 0;
-    for (const address of to) {
-      try { await sendEmail({ to: address, subject, html }); delivered += 1; } catch (e) { console.error("chat alert: one email failed", (e && e.name) || "unknown"); }
-    }
-    if (delivered === 0) return false;
+    if ((await emailEachAdmin(clinicId, { subject, html })) === 0) return false;
     const { error } = await supabase.from("chat_escalations")
       .update({ last_alert_at: new Date().toISOString(), alert_count: Math.min((Number(esc.alert_count) || 0) + 1, MAX_ALERTS) })
       .eq("id", esc.id).eq("clinic_id", clinicId).eq("status", "open");
@@ -328,7 +351,7 @@ const pausedNow = (esc, now = Date.now()) => esc.status === "open" && (!esc.auto
 /** Open handovers of this business, by chat id. */
 const openHandovers = async (clinicId) => {
   const { data, error } = await supabase.from("chat_escalations")
-    .select("id, conversation_id, type, reason, status, created_at, auto_resume_at")
+    .select("id, conversation_id, type, reason, status, created_at, auto_resume_at, taken_by, taken_at")
     .eq("clinic_id", clinicId).eq("status", "open").order("created_at", { ascending: false }).limit(500);
   if (error) throw error;
   const byChat = {};
@@ -336,18 +359,41 @@ const openHandovers = async (clinicId) => {
   return { list: data || [], byChat };
 };
 
-const publicHandover = (e) => (e ? {
-  id: e.id, type: e.type, type_label: ESCALATION_TYPES[e.type] || e.type, reason: e.reason, created_at: e.created_at,
+/** { user id: full name } for staff of THIS business only (a deleted user, or another business's, has no name). */
+const staffNames = async (clinicId, ids) => {
+  const wanted = [...new Set((ids || []).filter(Boolean))];
+  if (!wanted.length) return {};
+  const { data, error } = await supabase.from("users").select("id, full_name").eq("clinic_id", clinicId).in("id", wanted);
+  if (error) throw error;
+  return Object.fromEntries((data || []).map((u) => [u.id, u.full_name || null]));
+};
+
+/** When the customer last wrote (WhatsApp's 24-hour limit counts from here), or null. */
+const lastCustomerMessageAt = async (clinicId, conversationId) => {
+  const { data, error } = await supabase.from("chat_messages").select("created_at")
+    .eq("clinic_id", clinicId).eq("conversation_id", conversationId).eq("direction", "in")
+    .order("created_at", { ascending: false }).limit(1);
+  if (error) throw error;
+  return data && data[0] ? data[0].created_at : null;
+};
+
+// names + me: who has the chat, as a name and "is it me", never a user id.
+const publicHandover = (e, names = {}, me = null) => (e ? {
+  id: e.id, type: e.type, type_label: TYPE_LABELS[e.type] || e.type, reason: e.reason, created_at: e.created_at,
   auto_resume_at: e.auto_resume_at || null, ai_paused: pausedNow(e),
+  taken: Boolean(e.taken_at), taken_by_me: Boolean(e.taken_by && e.taken_by === me), taken_by_name: (e.taken_by && names[e.taken_by]) || null,
 } : null);
 
-/** GET /api/chat/summary -> { open_handovers } for the menu badge. */
+/** GET /api/chat/summary -> { open_handovers, ai_problems } for the menu badge. */
 const summary = async (req, res) => {
   const clinicId = ownBusiness(req, res);
   if (!clinicId) return undefined;
   try {
     const { list } = await openHandovers(clinicId);
-    return sendSuccess(res, "Chat summary", { open_handovers: list.filter((e) => pausedNow(e)).length });
+    const { data: problems, error } = await supabase.from("chat_conversations").select("id")
+      .eq("clinic_id", clinicId).not("ai_error_at", "is", null).limit(100);
+    if (error) throw error;
+    return sendSuccess(res, "Chat summary", { open_handovers: list.filter((e) => pausedNow(e)).length, ai_problems: (problems || []).length });
   } catch (error) {
     return fail(res, "summary", error);
   }
@@ -359,19 +405,20 @@ const cleanSearch = (v) => {
   return v.replace(/[^\p{L}\p{N} ]/gu, " ").replace(/\s+/g, " ").trim().slice(0, 40);
 };
 
-/** GET /api/chat/conversations?search=&filter=paused&before=<last_message_at> */
+/** GET /api/chat/conversations?search=&filter=paused|problem&before=<last_message_at> */
 const listConversations = async (req, res) => {
   const clinicId = ownBusiness(req, res);
   if (!clinicId) return undefined;
   const q = req.query || {};
   if (q.before !== undefined && !isTime(q.before)) return sendError(res, "Invalid 'before' time.", 400);
-  if (q.filter !== undefined && !["all", "paused"].includes(q.filter)) return sendError(res, "filter must be all or paused.", 400);
+  if (q.filter !== undefined && !["all", "paused", "problem"].includes(q.filter)) return sendError(res, "filter must be all, paused or problem.", 400);
   const search = cleanSearch(q.search);
   try {
-    const { byChat } = await openHandovers(clinicId);
+    const { list, byChat } = await openHandovers(clinicId);
     let query = supabase.from("chat_conversations")
-      .select("id, customer_phone, customer_name, last_message_at, created_at")
+      .select("id, customer_phone, customer_name, last_message_at, created_at, ai_error_at")
       .eq("clinic_id", clinicId);
+    if (q.filter === "problem") query = query.not("ai_error_at", "is", null);
     if (q.filter === "paused") {
       const ids = Object.keys(byChat);
       if (ids.length === 0) return sendSuccess(res, "Chats", { conversations: [], next_before: null });
@@ -386,7 +433,8 @@ const listConversations = async (req, res) => {
     if (q.before) query = query.lt("last_message_at", new Date(q.before).toISOString());
     const { data, error } = await query.order("last_message_at", { ascending: false }).limit(PAGE);
     if (error) throw error;
-    const rows = (data || []).map((c) => ({ ...c, handover: publicHandover(byChat[c.id]) }));
+    const names = await staffNames(clinicId, list.map((e) => e.taken_by));
+    const rows = (data || []).map((c) => ({ ...c, handover: publicHandover(byChat[c.id], names, req.user.id) }));
     return sendSuccess(res, "Chats", {
       conversations: rows,
       next_before: rows.length === PAGE ? rows[rows.length - 1].last_message_at : null,
@@ -405,17 +453,21 @@ const listMessages = async (req, res) => {
   const before = req.query && req.query.before;
   if (before !== undefined && !isTime(before)) return sendError(res, "Invalid 'before' time.", 400);
   try {
-    const chat = await ownChat(res, clinicId, id.toLowerCase(), "id, customer_phone, customer_name, last_message_at, created_at");
+    const chat = await ownChat(res, clinicId, id.toLowerCase(), "id, customer_phone, customer_name, last_message_at, created_at, ai_error_at");
     if (!chat) return undefined;
-    let query = supabase.from("chat_messages").select("id, direction, sender, body, created_at")
+    let query = supabase.from("chat_messages").select("id, direction, sender, body, created_at, delivery, staff_user_id")
       .eq("clinic_id", clinicId).eq("conversation_id", chat.id);
     if (before) query = query.lt("created_at", new Date(before).toISOString());
     const { data, error } = await query.order("created_at", { ascending: false }).limit(MSG_PAGE);
     if (error) throw error;
     const { byChat } = await openHandovers(clinicId);
-    const messages = data || [];
+    const handover = byChat[chat.id];
+    const names = await staffNames(clinicId, [handover && handover.taken_by, ...(data || []).map((m) => m.staff_user_id)]);
+    const messages = (data || []).map(({ staff_user_id: staffId, ...m }) => (m.sender === "staff"
+      ? { ...m, delivery: shownDelivery(m), staff_name: names[staffId] || null } : m));
+    const { open, until } = replyWindow(await lastCustomerMessageAt(clinicId, chat.id));
     return sendSuccess(res, "Chat", {
-      conversation: { ...chat, handover: publicHandover(byChat[chat.id]) },
+      conversation: { ...chat, handover: publicHandover(handover, names, req.user.id), can_write: canWrite(req.user), reply_open: open, reply_until: until },
       messages,
       next_before: messages.length === MSG_PAGE ? messages[messages.length - 1].created_at : null,
     });
@@ -432,7 +484,7 @@ const listEscalations = async (req, res) => {
   if (!["open", "resolved"].includes(status)) return sendError(res, "status must be open or resolved.", 400);
   try { 
     const { data, error } = await supabase.from("chat_escalations")
-      .select("id, conversation_id, type, reason, status, created_at, auto_resume_at, resolved_at, resolved_how, resolution_note, resolved_by")
+      .select("id, conversation_id, type, reason, status, created_at, auto_resume_at, resolved_at, resolved_how, resolution_note, resolved_by, taken_by, taken_at")
       .eq("clinic_id", clinicId).eq("status", status).order("created_at", { ascending: false }).limit(100);
     if (error) throw error;
     const ids = [...new Set((data || []).map((e) => e.conversation_id).filter(Boolean))];
@@ -443,18 +495,11 @@ const listEscalations = async (req, res) => {
       chats = r.data || [];
     }
     const chatOf = Object.fromEntries(chats.map((c) => [c.id, c]));
-        // Who resolved it: names of THIS business's staff only (a deleted user just shows no name).
-    const staffIds = [...new Set((data || []).map((e) => e.resolved_by).filter(Boolean))];
-    let staff = [];
-    if (staffIds.length) {
-      const r = await supabase.from("users").select("id, full_name").eq("clinic_id", clinicId).in("id", staffIds);
-      if (r.error) throw r.error;
-      staff = r.data || [];
-    }
-    const nameOf = Object.fromEntries(staff.map((u) => [u.id, u.full_name]));
+    // Who resolved it / has it: names of THIS business's staff only (a deleted user just shows no name).
+    const nameOf = await staffNames(clinicId, (data || []).flatMap((e) => [e.resolved_by, e.taken_by]));
     return sendSuccess(res, "Handovers", {
       escalations: (data || []).map((e) => ({
-        ...publicHandover(e), status: e.status, conversation_id: e.conversation_id,
+        ...publicHandover(e, nameOf, req.user.id), status: e.status, conversation_id: e.conversation_id,
         customer: chatOf[e.conversation_id] ? { name: chatOf[e.conversation_id].customer_name, phone: chatOf[e.conversation_id].customer_phone } : null,
         resolved_at: e.resolved_at || null, resolved_how: e.resolved_how || null, resolution_note: e.resolution_note || null,
         resolved_by_name: (e.resolved_by && nameOf[e.resolved_by]) || null,
@@ -477,10 +522,11 @@ const resolveEscalation = async (req, res) => {
   const note = typeof rawNote === "string" ? rawNote.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim() : "";
   if (Array.from(note).length > 300) return sendError(res, "Keep the note under 300 characters.", 400);
   try {
-    const { data, error } = await supabase.from("chat_escalations")
+    let query = supabase.from("chat_escalations")
       .update({ status: "resolved", resolved_how: "staff", resolved_by: req.user.id, resolved_at: new Date().toISOString(), resolution_note: note || null })
-      .eq("id", id.toLowerCase()).eq("clinic_id", clinicId).eq("status", "open")
-      .select("id, conversation_id, type");
+      .eq("id", id.toLowerCase()).eq("clinic_id", clinicId).eq("status", "open");
+    if (!canWrite(req.user)) query = query.is("taken_at", null); // doctors can't end a chat a colleague is handling
+    const { data, error } = await query.select("id, conversation_id, type");
     if (error) throw error;
     if (!data || data.length === 0) return sendError(res, "This handover is not open (already resolved, or not found).", 409);
 
@@ -501,4 +547,6 @@ module.exports = {
   messageIn, messageOut, escalate, housekeeping,
   summary, listConversations, listMessages, listEscalations, resolveEscalation,
   alertEmail, cleanSearch,
+  // shared with staffChatController.js
+  fail, ownBusiness, ownChat, activeClinic, staffNames, emailAdmins, lastCustomerMessageAt,
 };

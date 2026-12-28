@@ -28,6 +28,7 @@ const {
   SETTINGS_COLUMNS, ALL_SETTINGS_COLUMNS, DEFAULT_SETTINGS, isUuid, buildSettingsUpdates, toPublicSettings, settingsOptions,
   todayIn, addDays, checkClosedDate, buildBusinessContext,
 } = require("../services/businessSettingsService");
+const { handledBlock } = require("../services/staffChatService");
 const { usedByOtherBusiness, NOT_YOURS } = require("../services/calendarRules");
 const { getBookingLinkService } = require("../services/bookingLinkService");
 
@@ -192,6 +193,31 @@ const personalCode = async (clinicId, conversationId) => {
 };
 
 /**
+ * What staff wrote in this chat, for the AI: only when a person handled it and gave it back in the last
+ * 24 hours. "" when there is nothing, or when it can't be read (the AI must keep working).
+ */
+const staffHandled = async (clinicId, conversationId) => {
+  if (!isUuid(conversationId)) return "";
+  try {
+    const id = conversationId.toLowerCase();
+    const { data: rows, error } = await supabase.from("chat_escalations").select("created_at, resolved_at")
+      .eq("clinic_id", clinicId).eq("conversation_id", id).eq("status", "resolved").not("taken_at", "is", null)
+      .gte("resolved_at", new Date(Date.now() - 24 * 3600000).toISOString())
+      .order("resolved_at", { ascending: false }).limit(1);
+    if (error) throw error;
+    if (!rows || !rows[0]) return "";
+    const { data: messages, error: e2 } = await supabase.from("chat_messages").select("sender, body, delivery, created_at")
+      .eq("clinic_id", clinicId).eq("conversation_id", id).gte("created_at", rows[0].created_at).lte("created_at", rows[0].resolved_at)
+      .order("created_at", { ascending: false }).limit(40);
+    if (e2) throw e2;
+    return handledBlock((messages || []).reverse());
+  } catch (error) {
+    console.error("business context: staff part not read", (error && (error.code || error.name)) || "unknown");
+    return "";
+  }
+};
+
+/**
  * POST /api/internal/whatsapp/business-context  (n8n, internal key) { clinic_id }
  * clinic_id must come from resolve-clinic. Unknown business 404, inactive 403, no settings 404:
  * in every one of those cases n8n must NOT run the AI.
@@ -223,6 +249,7 @@ const getBusinessContext = async (req, res) => {
 
     const linkCode = settings.booking_url ? await personalCode(id, req.body.conversation_id) : null;
     const context = buildBusinessContext({ clinic, settings, closedDates: closedDates || [], linkCode });
+    context.settings_block += await staffHandled(id, req.body.conversation_id); // already in the AI's prompt
     return sendSuccess(res, "Business context", { clinic_id: id, ...context });
   } catch (error) {
     return fail(res, "context", error);

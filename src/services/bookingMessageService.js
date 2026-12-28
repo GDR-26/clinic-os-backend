@@ -10,8 +10,8 @@
  *
  * GOOD TO KNOW:
  *  - WhatsApp allows ONE button in a normal message, so the phone number is a text link. A real "Copy"
- *    button exists only in templates approved by Meta, so n8n sends the Booking ID once more on its own:
- *    press and hold copies just the ID.
+ *    button exists only in templates approved by Meta. The customer copies the whole message instead: the
+ *    booking form finds the Booking ID in it.
  *  - The Booking ID is made in n8n after this text is written: BOOKING_ID marks its place.
  *  - Trouble here never stops a booking: the answer is then "" and n8n sends its own short text.
  *
@@ -53,7 +53,7 @@ const confirmationCard = ({ clinic, settings, row, kind, code = CODE_PLACE }) =>
   lines.push(`${e("📅")}When: *${dateLabel(tz, at)}, ${timeLabel(tz, at)}*`);
   lines.push(`${e("📍")}Where: ${[name, address].filter(Boolean).join(", ")}`);
   if (phone) lines.push(`${e("📞")}Call: ${phone}`);
-  lines.push("", `${e("🆔")}Booking ID: ${code}`, "You need it to change or cancel. To copy it, press and hold the next message.");
+  lines.push("", `${e("🆔")}Booking ID: ${code}`, "You need it to change or cancel. To copy it, press and hold this message.");
   const text = lines.join("\n");
   const url = directionsUrl({ name, address, mapsUrl: s.maps_url });
   if (!url) return { recipient_type: "individual", type: "text", text: { body: text } };
