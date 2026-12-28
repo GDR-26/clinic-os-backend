@@ -5,7 +5,7 @@
  *
  *   n8n only (internal key, src/routes/chatInternal.js), clinic_id ALWAYS from resolve-clinic:
  *   POST /api/internal/chat/message-in     save the customer's message; answer "is the AI paused?"
- *   POST /api/internal/chat/message-out    save the AI's reply
+ *   POST /api/internal/chat/message-out    save the AI's reply (and what it couldn't answer)
  *   POST /api/internal/chat/escalate       the AI's handover tool: create it, email the admins
  *   POST /api/internal/chat/housekeeping   hourly: clean-up + reminder emails for open handovers
  *
@@ -37,6 +37,7 @@ const {
   TYPE_LABELS, MAX_ALERTS, displayPhone,
 } = require("../services/chatService");
 const { canWrite, replyWindow, shownDelivery } = require("../services/staffChatService");
+const { recordUnanswered } = require("../services/unansweredService");
 
 const fail = (res, where, error) => {
   // Log only a short code: never chat text, phone numbers or names.
@@ -171,7 +172,11 @@ const whileWaiting = async (clinic, conversationId) => {
   }
 };
 
-/** POST /api/internal/chat/message-out { clinic_id, conversation_id, body, sender? (ai|system) } */
+/**
+ * POST /api/internal/chat/message-out { clinic_id, conversation_id, body, sender? (ai|system), lookups? }
+ * lookups = the AI's tool calls for this reply [{ tool, input, log, result }]: used only to notice a
+ * question it couldn't answer (services/unansweredService.js), never saved.
+ */
 const messageOut = async (req, res) => {
   const body = req.body || {};
   const { value, error: problem } = checkOutgoing(body);
@@ -189,7 +194,9 @@ const messageOut = async (req, res) => {
     const { error: touchError } = await supabase.from("chat_conversations")
       .update({ last_message_at: now, updated_at: now, ...(value.sender === "ai" ? { ai_error_at: null } : {}) }).eq("id", value.conversation_id).eq("clinic_id", clinic.id);
     if (touchError) throw touchError;
-    return sendSuccess(res, "Reply saved", { conversation_id: value.conversation_id });
+    const unanswered = value.sender === "ai" && body.lookups
+      ? await recordUnanswered(supabase, { clinicId: clinic.id, conversationId: value.conversation_id, reply: value.body, lookups: body.lookups }) : 0;
+    return sendSuccess(res, "Reply saved", { conversation_id: value.conversation_id, unanswered });
   } catch (error) {
     return fail(res, "message-out", error);
   }
