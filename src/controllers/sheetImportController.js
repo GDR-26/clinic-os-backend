@@ -17,11 +17,14 @@ const { sendSuccess, sendError } = require("../utils/response");
 const { createAuditLog, AUDIT_ACTIONS, getClientIp } = require("../middleware/audit");
 const { isUuid } = require("../services/businessSettingsService");
 const { getSheetImportService } = require("../services/sheetImportService");
+const { inSupabase } = require("../config/bookingStore");
 
 let running = false; // one import at a time on this server (a second click waits for the first)
 
 const importSheet = async (req, res) => {
   if (!req.clinicId || !isUuid(String(req.clinicId))) return sendError(res, "Choose a business first.", 400);
+  // After the switch the Sheet is only a copy of Replyo's bookings: nothing to bring over any more.
+  if (inSupabase()) return sendError(res, "Replyo keeps all bookings itself now. The Google Sheet is only a spare copy.", 409);
   const clinicId = String(req.clinicId).toLowerCase();
   const confirm = Boolean(req.body && req.body.confirm === true);
   if (confirm && running) return sendError(res, "An import is already running. Please wait a moment.", 409);
@@ -39,7 +42,7 @@ const importSheet = async (req, res) => {
         clinicId,
         entityType: "appointment",
         entityId: null,
-        details: { added: out.summary.added, to_add: out.summary.to_add, skipped: out.summary.skipped },
+        details: { added: out.summary.added, to_add: out.summary.to_add, skipped: out.summary.skipped, matched: out.summary.sync.matched, messages: out.summary.sync.messages },
         ipAddress: getClientIp(req),
       });
     }

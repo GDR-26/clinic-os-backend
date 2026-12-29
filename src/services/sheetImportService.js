@@ -18,6 +18,11 @@
  *   (no person), 30 minutes (the Booking Engine always made 30-minute Calendar events).
  * - Nothing private in the answer: booking code, date/time and the reason only (no names, phones).
  *
+ * BEFORE THE SWITCH TO SUPABASE (2026-12-29): the same button also compares every Sheet row with
+ * Replyo's record and brings over what only the Sheet knows (planSync): Google's event id, a visit marked
+ * attended / missed / cancelled there, and which reminders already went out, so nobody gets them twice.
+ * Other differences are only listed; Replyo's record is never overwritten with an older time.
+ *
  * HOW IT CONNECTS: src/controllers/sheetImportController.js (admin only). Tested in
  * test/sheetImport.test.js with fake n8n + fake database.
  * ============================================================
@@ -54,6 +59,7 @@ const tidyRow = (raw) => {
     bookingDatetime: clean(r.bookingdatetime),
     status: clean(r.status).toLowerCase().replace(/\s+/g, "_"),
     attended: clean(r.attended).toLowerCase(),
+    sent: { first_reminder: clean(r.reminder24hrsent), second_reminder: clean(r.reminder1hrsent), review: clean(r.reviewsent), no_show: clean(r.noshowsent) },
   };
 };
 
@@ -148,6 +154,52 @@ const planImport = ({ clinicId, sheetRows, existing = [], services = [], timezon
   return { add, skipped };
 };
 
+/**
+ * planSync - pure. For Sheet rows that Replyo already has: what to copy, and what is different.
+ * `existing` = this business's appointments, `messages` = its rows of booking_messages.
+ */
+const planSync = ({ clinicId, sheetRows, existing = [], messages = [], timezone }) => {
+  const byCode = new Map(existing.filter((e) => e.booking_code).map((e) => [String(e.booking_code).toUpperCase(), e]));
+  const key = (id, kind, at) => `${id}|${kind}|${Date.parse(at)}`;
+  const there = new Set(messages.map((m) => key(m.appointment_id, m.kind, m.starts_at)));
+  const eventIds = new Set(existing.map((e) => e.calendar_event_id).filter(Boolean));
+  const out = { matched: 0, updates: [], messages: [], differences: [], only_in_replyo: 0 };
+  const seen = new Set();
+  for (const raw of sheetRows) {
+    const row = tidyRow(raw);
+    const mine = row.code && !seen.has(row.code) ? byCode.get(row.code) : null;
+    if (!mine) continue;
+    seen.add(row.code);
+    out.matched += 1;
+    const patch = {};
+    if (row.eventId && !mine.calendar_event_id && !eventIds.has(row.eventId)) { patch.calendar_event_id = row.eventId.slice(0, 200); eventIds.add(row.eventId); }
+    const status = statusOf(row);
+    if (status && status !== mine.status) {
+      if (mine.status === "booked" && mine.check_state === "ok" && ["cancelled", "attended", "not_attended"].includes(status)) patch.status = status;
+      else out.differences.push({ booking_code: row.code, what: "status", sheet: status, replyo: mine.status });
+    }
+    const start = startOf(row, timezone);
+    if (start !== null && start !== Date.parse(mine.starts_at)) {
+      out.differences.push({ booking_code: row.code, what: "time", sheet: new Date(start).toISOString(), replyo: mine.starts_at });
+    }
+    if (Object.keys(patch).length) out.updates.push({ id: mine.id, booking_code: row.code, patch });
+    for (const [kind, value] of Object.entries(row.sent)) {
+      if (/^(|no|false|0)$/i.test(value) || there.has(key(mine.id, kind, mine.starts_at))) continue;
+      out.messages.push({ clinic_id: clinicId, appointment_id: mine.id, kind, starts_at: mine.starts_at, status: /^yes$/i.test(value) ? "sent" : "failed", from_sheet: true });
+    }
+  }
+  out.only_in_replyo = existing.filter((e) => e.booking_code && !["failed", "pending"].includes(e.status) && !seen.has(String(e.booking_code).toUpperCase())).length;
+  return out;
+};
+
+const summariseSync = (s) => ({
+  matched: s.matched, only_in_replyo: s.only_in_replyo,
+  event_ids: s.updates.filter((u) => u.patch.calendar_event_id).length,
+  statuses: s.updates.filter((u) => u.patch.status).length,
+  messages: s.messages.length,
+  differences: s.differences.slice(0, MAX_LISTED), differences_total: s.differences.length,
+});
+
 /** Counts per reason and per status, plus up to MAX_LISTED problem rows (no names or phones). */
 const summarise = ({ sheetTotal, add, skipped, added = null, failed = [] }) => {
   const byStatus = {};
@@ -179,26 +231,37 @@ const createSheetImportService = ({ db, fetchSheetRows, log = console }) => {
     if (!settings) return { notSetUp: true };
     const timezone = effectiveRules(settings).timezone;
 
-    const { data: existing, error: e2 } = await db.from("appointments")
-      .select("booking_code, starts_at, ends_at, status").eq("clinic_id", clinicId);
-    if (e2) throw e2;
+    const all = async (table, columns) => { // Supabase returns at most 1,000 rows at a time
+      const out = [];
+      for (let i = 0; ; i += 1000) {
+        const { data, error } = await db.from(table).select(columns).eq("clinic_id", clinicId).order("id", { ascending: true }).range(i, i + 999);
+        if (error) throw error;
+        out.push(...(data || []));
+        if (!data || data.length < 1000) return out;
+      }
+    };
+    const existing = await all("appointments", "id, booking_code, starts_at, ends_at, status, check_state, calendar_event_id");
+    const messages = await all("booking_messages", "id, appointment_id, kind, starts_at");
     const { data: services, error: e3 } = await db.from("business_catalog_items")
       .select("id, name").eq("clinic_id", clinicId).eq("item_type", "service");
     if (e3) throw e3;
 
-    return { rows, plan: planImport({ clinicId, sheetRows: rows, existing: existing || [], services: services || [], timezone }) };
+    return {
+      rows, plan: planImport({ clinicId, sheetRows: rows, existing, services: services || [], timezone }),
+      sync: planSync({ clinicId, sheetRows: rows, existing, messages, timezone }),
+    };
   };
 
   /** preview - nothing is written. */
   const preview = async (clinicId) => {
     const l = await load(clinicId);
     if (!l.plan) return l;
-    return { summary: summarise({ sheetTotal: l.rows.length, ...l.plan }) };
+    return { summary: { ...summarise({ sheetTotal: l.rows.length, ...l.plan }), sync: summariseSync(l.sync) } };
   };
 
   /** run - adds the planned rows one by one; the database still refuses overlaps and repeated codes. */
   const run = async (clinicId) => {
-    const l = await load(clinicId);
+    let l = await load(clinicId);
     if (!l.plan) return l;
     let added = 0;
     const failed = [];
@@ -209,7 +272,15 @@ const createSheetImportService = ({ db, fetchSheetRows, log = console }) => {
       if (reason === "not_saved") log.error("sheet import: row not saved", error.code || "unknown");
       failed.push({ booking_code: row.booking_code, starts_at: row.starts_at, reason });
     }
-    return { summary: summarise({ sheetTotal: l.rows.length, add: l.plan.add, skipped: l.plan.skipped, added, failed }) };
+    const summary = summarise({ sheetTotal: l.rows.length, add: l.plan.add, skipped: l.plan.skipped, added, failed });
+    if (added) l = await load(clinicId); // the rows just added also get their event id and messages
+    let notSaved = 0;
+    const save = async (query) => { const { error } = await query; if (error && error.code !== "23505") { notSaved += 1; log.error("sheet sync: not saved", error.code || "unknown"); } };
+    for (const u of l.sync.updates) {
+      await save(db.from("appointments").update({ ...u.patch, updated_at: new Date().toISOString() }).eq("id", u.id).eq("clinic_id", clinicId));
+    }
+    for (const m of l.sync.messages) await save(db.from("booking_messages").insert(m));
+    return { summary: { ...summary, sync: { ...summariseSync(l.sync), not_saved: notSaved } } };
   };
 
   return { preview, run };
@@ -239,6 +310,6 @@ const getSheetImportService = () => {
 };
 
 module.exports = {
-  createSheetImportService, getSheetImportService, planImport, tidyRow, startOf, statusOf, summarise,
+  createSheetImportService, getSheetImportService, planImport, planSync, tidyRow, startOf, statusOf, summarise,
   fetchSheetRowsFor, DURATION, MAX_ROWS,
 };

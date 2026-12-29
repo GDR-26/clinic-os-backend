@@ -223,6 +223,7 @@ module.exports = {
   effectiveRules,
   dayKey,
   offsetMinutes,
+  offsetText,
   localToInstant,
   daySlots,
   reasonMessage,
