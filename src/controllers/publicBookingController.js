@@ -23,6 +23,7 @@
  * ============================================================
  */
 const { validatePhone, validateEmail } = require("../utils/validators");
+const { fullPhone } = require("../utils/fullPhone");
 const { sendSuccess, sendError, sendServerError } = require("../utils/response");
 const { createAuditLog, AUDIT_ACTIONS, getClientIp } = require("../middleware/audit");
 const bookingRules = require("../services/bookingRulesService");
@@ -39,13 +40,6 @@ const isDate = (v) => {
   if (typeof v !== "string" || !DATE_RE.test(v)) return false;
   const d = new Date(`${v}T00:00:00Z`);
   return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === v; // no 31 February
-};
-
-/** 98765 43210, 09876543210 or 919876543210 -> 919876543210 (as the old form and n8n do). */
-const fullPhone = (v) => {
-  let d = String(v || "").replace(/\D/g, "");
-  if (d.length === 11 && d.startsWith("0")) d = d.slice(1);
-  return d.length === 10 ? `91${d}` : d;
 };
 
 const open = async (req, res) => {

@@ -144,14 +144,14 @@ const orderLanes = (lanes, rows = []) => {
 const bookOutcome = (result) => {
   if (result && typeof result === "object") {
     if (typeof result.bookingId === "string" && result.bookingId.trim()) return "done";
-    if (result.status === "slot_taken") return "certain_fail";
+    if (result.status === "slot_taken" || result.status === "not_done") return "certain_fail";
   }
   return "unknown";
 };
 const rescheduleOutcome = (result) => {
   if (result && typeof result === "object") {
     if (result.status === "rescheduled") return "done";
-    if (result.status === "slot_taken" || result.status === "not_found") return "certain_fail";
+    if (["slot_taken", "not_found", "not_done"].includes(result.status)) return "certain_fail";
   }
   return "unknown";
 };

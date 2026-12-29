@@ -21,6 +21,7 @@
 
 const supabase = require("../config/supabase");
 const { sendSuccess, sendError } = require("../utils/response");
+const { inSupabase } = require("../config/bookingStore");
 const { isUuid } = require("../services/businessSettingsService");
 const { JOBS, MAX_ROWS, REMINDER_COLUMNS, planMessages } = require("../services/reminderService");
 
@@ -32,6 +33,9 @@ const reminderPlan = async (req, res) => {
   if (!JOBS.includes(body.job)) return sendError(res, `job must be one of ${JOBS.join(", ")}.`, 400);
   if (!Array.isArray(body.rows)) return sendError(res, "rows must be a list.", 400);
   if (body.rows.length > MAX_ROWS) return sendError(res, `Send at most ${MAX_ROWS} rows.`, 400);
+
+  // The new way: Replyo's own clock sends these (visitMessageService), so the old n8n timers get nothing to send.
+  if (inSupabase()) return sendSuccess(res, "Reminder plan", { clinic_id: body.clinic_id.toLowerCase(), job: body.job, rows: body.rows.length, send: [], skipped: { sent_by_replyo: body.rows.length } });
 
   try {
     const id = body.clinic_id.toLowerCase();

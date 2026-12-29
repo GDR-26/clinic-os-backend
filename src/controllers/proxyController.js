@@ -14,6 +14,9 @@ const bookingRules = require("../services/bookingRulesService");
 // Multi-staff Part 2: the booking record (Supabase first, then n8n). See src/services/appointmentService.js.
 const { getAppointmentService, MESSAGES: BOOKING_MESSAGES } = require("../services/appointmentService");
 const { calendarsOf } = require("../services/calendarRules");
+const { getBookingEngine } = require("../services/bookingEngine"); // reads a booking from the Sheet (old way) or Supabase
+const { inSupabase } = require("../config/bookingStore");
+const { cleanBookingCode } = require("../utils/bookingCode");
 
 /**
  * clinicForRequest - The ONLY place a controller gets a clinic ID from.
@@ -103,6 +106,10 @@ const getSlots = async (req, res) => {
     }
 
     const main = await service.mainCalendar(clinicId);
+    if (!main && inSupabase()) { // no calendar of its own: never look at another one
+      console.error("getSlots: this business has no main Google calendar");
+      return sendSuccess(res, "Slots retrieved", { date, available: [], total: 0, closed: false, message: BOOKING_MESSAGES.calendar_unreadable });
+    }
     const result = await n8nService.getAvailableSlots(date, clinicId, {
       hours: day.ranges.join(","), step: day.step, tz_offset: day.offset, duration: a.duration,
       ...(main ? { main_calendar: main, calendars: calendarsOf(a.lanes, main).join(",") } : {}),
@@ -202,13 +209,13 @@ const digitsOnly = (v) => String(v || "").replace(/\D/g, "");
 const INELIGIBLE_STATUSES = ["cancelled", "attended", "not_attended"];
 
 const getVerifiedAppointment = async (bookingId, phone, clinicId) => {
-  const id = String(bookingId || "").trim().toUpperCase();
+  const id = cleanBookingCode(bookingId);
   const phoneDigits = digitsOnly(phone);
   if (!id || phoneDigits.length < 10) return null;
 
   let result;
   try {
-    result = await n8nService.findAppointment(id, "", clinicId);
+    result = await getBookingEngine().findAppointment(id, "", clinicId);
   } catch (err) {
     console.error("getVerifiedAppointment lookup failed:", err.message);
     return null;
@@ -259,7 +266,7 @@ const findAppointment = async (req, res) => {
       return sendError(res, "Please provide either a Booking ID or phone number.");
     }
 
-    const result = await n8nService.findAppointment(bookingId || "", phone || "", clinicForRequest(req));
+    const result = await getBookingEngine().findAppointment(bookingId || "", phone || "", clinicForRequest(req));
     sendSuccess(res, "Appointment found", result);
   } catch (error) {
     sendServerError(res, error);
@@ -285,7 +292,8 @@ const rescheduleAppointment = async (req, res) => {
       email = verified.email;
     }
 
-    const requiredCheck = validateRequired({ bookingId, eventId, new_booking_time }, ["bookingId", "eventId", "new_booking_time"]);
+    // The new way knows Google's event id itself.
+    const requiredCheck = validateRequired({ bookingId, eventId, new_booking_time }, ["bookingId", ...(inSupabase() ? [] : ["eventId"]), "new_booking_time"]);
     if (!requiredCheck.valid) return sendError(res, requiredCheck.message);
 
     const rules = await rulesForTime(req, res, new_booking_time);
@@ -300,6 +308,8 @@ const rescheduleAppointment = async (req, res) => {
     if (out.kind === "taken" || out.kind === "overlap_self") return sendError(res, out.message, 409);
     const { result } = out;
 
+    // Refused = nothing was changed: the caller reads why in data.status, and the log stays true.
+    if (out.kind === "refused") return sendSuccess(res, result.message || "Nothing was changed.", result);
     await createAuditLog({
       action: AUDIT_ACTIONS.APPOINTMENT_RESCHEDULED,
       userId: req.user?.id || null,
@@ -340,7 +350,7 @@ const cancelAppointment = async (req, res) => {
     }
 
     // Required: bookingId + eventId (matches Cancel Engine WF validation)
-    const requiredCheck = validateRequired({ bookingId, eventId }, ["bookingId", "eventId"]);
+    const requiredCheck = validateRequired({ bookingId, eventId }, ["bookingId", ...(inSupabase() ? [] : ["eventId"])]);
     if (!requiredCheck.valid) return sendError(res, requiredCheck.message);
 
     const out = await getAppointmentService().cancel({
@@ -359,6 +369,9 @@ const cancelAppointment = async (req, res) => {
     });
     if (out.kind === "confirming" || out.kind === "in_progress") return sendWaiting(res, out);
     const { result } = out;
+
+    // Refused = nothing was changed: the caller reads why in data.status, and the log stays true.
+    if (out.kind === "refused") return sendSuccess(res, result.message || "Nothing was changed.", result);
 
     // Log cancellation in audit table
     await createAuditLog({
@@ -395,20 +408,20 @@ const markAttendance = async (req, res) => {
       return sendError(res, "Action must be 'attended' or 'not_attended'");
     }
 
-    // Call n8n mark attendance webhook
-    const result = await n8nService.callN8n(
-      "mark-attendance",
-      "POST",
-      { bookingId, action },
-      {},
-      clinicForRequest(req)
-    );
-
-    // The booking record follows. A failure here must not hide that n8n already marked it.
-    try {
-      await getAppointmentService().markAttendance({ clinicId: clinicForRequest(req), bookingCode: bookingId, action });
-    } catch (e) {
-      console.error("attendance: record update failed", (e && e.code) || "unknown");
+    let result = { success: true };
+    if (inSupabase()) {
+      if (!clinicForRequest(req)) return sendError(res, "Choose a business first.", 400);
+      const row = await getAppointmentService().markAttendance({ clinicId: clinicForRequest(req), bookingCode: bookingId, action });
+      if (!row) return sendError(res, "This booking can't be marked. Refresh the page and look at its status.", 409);
+    } else {
+      // Old way: n8n marks the Sheet, then the booking record follows. A failure of the second step must
+      // not hide that n8n already marked it.
+      result = await n8nService.callN8n("mark-attendance", "POST", { bookingId, action }, {}, clinicForRequest(req));
+      try {
+        await getAppointmentService().markAttendance({ clinicId: clinicForRequest(req), bookingCode: bookingId, action });
+      } catch (e) {
+        console.error("attendance: record update failed", (e && e.code) || "unknown");
+      }
     }
 
     // Log the action

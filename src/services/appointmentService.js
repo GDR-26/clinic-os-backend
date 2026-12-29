@@ -21,6 +21,10 @@
  * up, one person does them all), the customer can ask for one person, staff can change how long a visit
  * takes (changeLength), and freeing a time calls onFreed so the waiting list is checked.
  *
+ * THE NEW WAY (BOOKING_STORE, 2026-12-29): the same order, but Replyo makes the Booking ID and sends the
+ * messages, and n8n only makes the Calendar event (see bookingEngine.js). Asking n8n twice is then
+ * harmless, so an unknown outcome is settled by asking again after two minutes, not by reading the Sheet.
+ *
  * TENANT SAFETY: every query filters by the clinic id the caller passes (decided by middleware or by
  * the row itself in the checker, never by a browser or the AI); the database foreign keys also refuse
  * links to another business's person, service, login or booking.
@@ -29,6 +33,9 @@
 const rules = require("./appointmentRules");
 const { daySlots, effectiveRules } = require("./bookingRulesService");
 const calendarRules = require("./calendarRules");
+const { randomUUID } = require("node:crypto");
+const { newBookingCode } = require("../utils/bookingCode");
+const { eventIdFor, SORRY } = require("./bookingEngine");
 const { addDays, todayIn, isUuid } = require("./businessSettingsService");
 
 const ROW_COLUMNS = "id, clinic_id, booking_code, lane, team_member_id, staff_name, service_id, service_name, duration_minutes, "
@@ -36,6 +43,7 @@ const ROW_COLUMNS = "id, clinic_id, booking_code, lane, team_member_id, staff_na
   + "checked_at, alerted_at, sent_to_n8n_at, hold_for, source, calendar_id, calendar_event_id, created_by, created_at, updated_at, services";
 
 const CHECK_AFTER_MS = 10 * 60000;  // give n8n 10 minutes to finish before reading the Sheet back
+const ASK_AGAIN_AFTER_MS = 2 * 60000; // new way: n8n's part takes seconds, so ask again soon
 const RECHECK_GAP_MS = 4 * 60000;   // one look per row per checker round, even with two backends
 const MAX_ATTEMPTS = 6;             // n8n Find unreachable this many times -> needs review
 const CHECK_BATCH = 20;
@@ -83,10 +91,17 @@ const createAppointmentService = ({
   db, n8n, now = () => new Date(), notifyAdmins = async () => false, log = console,
   onFreed = async () => {}, onBooked = async () => {}, // the waiting list listens here
   messageFor = async () => "", // the customer's WhatsApp confirmation (bookingMessageService)
+  onChanged = async () => {}, // new way: { row, kind } after a change is saved: the customer's message, the spare Sheet copy
 } = {}) => {
-  /** Tell the waiting list. Never lets its trouble reach the booking that caused it. */
+  /** The new way: Supabase leads and n8n only touches Google. */
+  const leads = () => Boolean(n8n.isNew && n8n.isNew());
+
+  /** kind = booked | moved | cancelled | attended | not_attended. Nobody waits for this and it can't break a booking. */
+  const changed = (row, kind) => { if (leads() && row) tell(onChanged, { row, kind }); };
+
+  /** Tell the waiting list or the message sender. Never lets their trouble reach the booking that caused it. */
   const tell = async (listener, ...args) => {
-    try { await listener(...args); } catch (e) { log.error("waiting list: not told about a change", (e && (e.code || e.name)) || "unknown"); }
+    try { await listener(...args); } catch (e) { log.error("after a booking change: a follow-up step failed", (e && (e.code || e.name)) || "unknown"); }
   };
 
   /** The WhatsApp confirmation n8n sends. Its trouble never stops a booking: n8n then sends its own short text. */
@@ -329,10 +344,14 @@ const createAppointmentService = ({
     const startIso = new Date(ms).toISOString();
     const endIso = new Date(ms + a.duration * 60000).toISOString();
     const main = await mainCalendar(clinicId);
+    if (leads() && !main) {
+      log.error("booking: this business has no main Google calendar");
+      return { kind: "calendar", message: MESSAGES.calendar_unreadable };
+    }
 
     // "Anyone": if n8n finds something in the first person's Google Calendar, the next free person is tried.
     for (const l of lanes) {
-      const { data, error } = await saveAgain(() => db.from("appointments").insert({
+      const { data, error } = await addBooking({
         clinic_id: clinicId, lane: l.id, team_member_id: l.memberId, staff_name: l.name,
         service_id: a.service ? a.service.id : null, service_name: String(visit).slice(0, 120),
         ...(a.services ? { services: a.services } : {}),
@@ -342,7 +361,7 @@ const createAppointmentService = ({
         // The calendar really used is saved, so a later reschedule or cancel finds the event even if
         // the person's (or the business's) calendar address was changed in between.
         source, calendar_id: l.calendarId || main || null, created_by: userId,
-      }).select(ROW_COLUMNS).single());
+      });
       if (isOverlapError(error)) continue; // someone took this person a moment ago: try the next one
       if (error) throw error;
       const out = await sendBooking({ clinicId, row: data, fields: { ...fields, service: visit }, phone, main });
@@ -352,12 +371,22 @@ const createAppointmentService = ({
     return { kind: "taken", message: takenMessage };
   };
 
+  /** Saves a new booking. The new way gives it its Booking ID here (another one in the rare case it exists already). */
+  const addBooking = async (values) => {
+    for (let i = 0; ; i++) {
+      const id = randomUUID();
+      const own = leads() ? { id, booking_code: newBookingCode(), calendar_event_id: eventIdFor(id) } : {};
+      const out = await saveAgain(() => db.from("appointments").insert({ ...values, ...own }).select(ROW_COLUMNS).single());
+      if (!leads() || !isUniqueError(out.error) || i === 4) return out;
+    }
+  };
+
   /** The n8n half of one booking attempt: `row` is already saved and holds the time. */
   const sendBooking = async ({ clinicId, row, fields, phone, main }) => {
     let result;
     let outcome;
     try {
-      result = await n8n.bookAppointment({
+      result = leads() ? await n8n.makeEvent({ clinicId, row, main, ignore: await ignoreFor(clinicId, row) }) : await n8n.bookAppointment({
         name: fields.name, phone, booking_time: fields.booking_time, service: fields.service, mail: fields.mail || "",
         // Real length, the person, and the calendars: calendar_id = where the event goes (empty = main).
         end_time: row.ends_at, duration_minutes: row.duration_minutes, staff_name: row.staff_name || "",
@@ -372,6 +401,7 @@ const createAppointmentService = ({
 
     if (outcome === "certain_fail") {
       await setRow(clinicId, row.id, { status: "failed", check_state: "ok", check_reason: null });
+      if (result.status === "not_done") return { kind: "calendar", message: SORRY.not_done };
       return { kind: "taken", message: MESSAGES.taken };
     }
     if (outcome === "unknown") return { kind: "confirming", message: MESSAGES.confirming };
@@ -381,6 +411,7 @@ const createAppointmentService = ({
         status: "booked", check_state: "ok", check_reason: null,
         booking_code: String(result.bookingId).trim().toUpperCase(), calendar_event_id: result.eventId || null,
       });
+      changed(saved, "booked");
       return { kind: "booked", result, appointment: saved || row };
     } catch (error) {
       // n8n DID book it: the customer is told so. The row stays 'waiting' and the checker fills it in.
@@ -413,6 +444,7 @@ const createAppointmentService = ({
   const reschedule = async ({ clinicId, booking, bookingCode, newTime, notice, n8nPayload }) => {
     const row = await findByCode(clinicId, bookingCode);
     if (!row || !["booked", "pending"].includes(row.status)) {
+      if (leads()) return { kind: "refused", result: { status: "not_found", message: SORRY.not_found } };
       if (!row) log.warn("reschedule: no saved record for this booking (made before Part 2?)");
       return { kind: "passthrough", result: await n8n.rescheduleAppointment({ ...n8nPayload, main_calendar: await mainCalendar(clinicId) }, clinicId) };
     }
@@ -444,7 +476,9 @@ const createAppointmentService = ({
     let result;
     let outcome;
     try {
-      result = await n8n.rescheduleAppointment({
+      result = leads() ? await n8n.moveEvent({
+        clinicId, row, startsAt: hold.starts_at, endsAt: hold.ends_at, main: await mainCalendar(clinicId), ignore: await ignoreFor(clinicId, hold),
+      }) : await n8n.rescheduleAppointment({
         ...n8nPayload, end_time: hold.ends_at, calendar_id: row.calendar_id || "", appointment_id: row.id,
         main_calendar: await mainCalendar(clinicId), ignore: await ignoreFor(clinicId, hold),
         confirmation: await confirmationOf(clinicId, hold, "moved", row.booking_code),
@@ -462,8 +496,21 @@ const createAppointmentService = ({
     const { error: rpcError } = await db.rpc("complete_reschedule", { p_clinic_id: clinicId, p_hold_id: hold.id });
     // n8n DID move it. If the swap failed, the hold stays 'waiting' and the checker completes it.
     if (rpcError) log.error("reschedule: moved in n8n but the record swap failed", rpcError.code || "unknown");
-    else await tell(onFreed, clinicId, row.starts_at);
+    else {
+      await tell(onFreed, clinicId, row.starts_at);
+      await wasMoved(row, hold, result);
+    }
     return { kind: "done", result };
+  };
+
+  /** After a finished move (new way): Google's id when the event had to be made again, then the customer's message. */
+  const wasMoved = async (row, to, result) => {
+    if (!leads()) return;
+    const eventId = (result && result.eventId) || row.calendar_event_id;
+    if (eventId !== row.calendar_event_id) {
+      try { await setRow(row.clinic_id, row.id, { calendar_event_id: eventId }); } catch (e) { log.error("reschedule: Google's event id not saved", (e && e.code) || "unknown"); }
+    }
+    changed({ ...row, starts_at: to.starts_at, ends_at: to.ends_at, calendar_event_id: eventId }, "moved");
   };
 
   // ─────────────────────────────────────────
@@ -476,13 +523,15 @@ const createAppointmentService = ({
   const cancel = async ({ clinicId, bookingCode, n8nPayload }) => {
     const row = await findByCode(clinicId, bookingCode);
     if (!row || !["booked", "pending"].includes(row.status)) {
+      if (leads()) return { kind: "refused", result: { status: row && row.status === "cancelled" ? "already_cancelled" : "not_found", message: SORRY.not_found } };
       return { kind: "passthrough", result: await n8n.cancelAppointment({ ...n8nPayload, main_calendar: await mainCalendar(clinicId) }, clinicId) };
     }
     if (row.check_state !== "ok" || await waitingHoldOf(clinicId, row.id)) return { kind: "in_progress", message: MESSAGES.in_progress };
     let result;
     let outcome;
     try {
-      result = await n8n.cancelAppointment({ ...n8nPayload, calendar_id: row.calendar_id || "", appointment_id: row.id, main_calendar: await mainCalendar(clinicId) }, clinicId);
+      result = leads() ? await n8n.removeEvent({ clinicId, row, main: await mainCalendar(clinicId) })
+        : await n8n.cancelAppointment({ ...n8nPayload, calendar_id: row.calendar_id || "", appointment_id: row.id, main_calendar: await mainCalendar(clinicId) }, clinicId);
       outcome = rules.cancelOutcome(result);
     } catch (e) {
       log.error("cancel: n8n outcome unknown", (e && e.name) || "unknown");
@@ -493,7 +542,7 @@ const createAppointmentService = ({
       await setRow(clinicId, row.id, { check_state: "waiting", check_reason: "cancel", check_attempts: 0, sent_to_n8n_at: now().toISOString() });
       return { kind: "confirming", message: MESSAGES.cancel_confirming };
     }
-    await setRow(clinicId, row.id, { status: "cancelled", check_state: "ok", check_reason: null });
+    changed(await setRow(clinicId, row.id, { status: "cancelled", check_state: "ok", check_reason: null }), "cancelled");
     await tell(onFreed, clinicId, row.starts_at);
     return { kind: "done", result };
   };
@@ -571,6 +620,10 @@ const createAppointmentService = ({
   /** Google's event gets the new end. true only when n8n says it did. */
   const moveEventEnd = async (clinicId, row, endIso) => {
     try {
+      if (leads()) {
+        const moved = await n8n.moveEvent({ clinicId, row, startsAt: row.starts_at, endsAt: endIso, main: await mainCalendar(clinicId), check: false });
+        return moved.status === "rescheduled";
+      }
       let eventId = row.calendar_event_id;
       if (!eventId) {
         const found = rules.findRows(await n8n.findAppointment(row.booking_code, "", clinicId)) || [];
@@ -626,11 +679,14 @@ const createAppointmentService = ({
     return (data || []).length;
   };
 
-  /** After n8n marked attendance: the record follows (no record = nothing to do). */
+  /** Came or didn't come. Old way: after n8n marked the Sheet (no record = nothing to do). New way: this is the only place. */
   const markAttendance = async ({ clinicId, bookingCode, action }) => {
     const row = await findByCode(clinicId, bookingCode);
     if (!row || !["booked", "attended", "not_attended"].includes(row.status)) return null;
-    return setRow(clinicId, row.id, { status: action === "attended" ? "attended" : "not_attended" });
+    const status = action === "attended" ? "attended" : "not_attended";
+    const saved = await setRow(clinicId, row.id, { status });
+    changed(saved, status);
+    return saved;
   };
 
   /** Upcoming bookings that still hold a person's time (a person with these can't be removed). */
@@ -659,6 +715,36 @@ const createAppointmentService = ({
     return "needs_review";
   };
 
+  const originalOf = async (hold) => {
+    const { data, error } = await db.from("appointments").select(ROW_COLUMNS).eq("id", hold.hold_for).eq("clinic_id", hold.clinic_id).maybeSingle();
+    if (error) throw error;
+    return data || null;
+  };
+
+  /**
+   * askAgain (new way) - the same request once more. "Done" settles it. "Taken" means the first try never
+   * made it and somebody else is in Google at that time, so an admin decides. Anything else: next round.
+   */
+  const askAgain = async (row) => {
+    const clinicId = row.clinic_id;
+    const main = await mainCalendar(clinicId);
+    const from = (r, done, action) => (r.status === done ? { action, eventId: r.eventId } : { action: r.status === "slot_taken" ? "review" : "retry" });
+    if (row.check_reason === "book" && row.booking_code) {
+      const r = await n8n.makeEvent({ clinicId, row, main, ignore: await ignoreFor(clinicId, row) });
+      return { decision: { ...from(r, "booked", "booked"), code: row.booking_code }, original: null };
+    }
+    if (row.check_reason === "reschedule") {
+      const original = await originalOf(row);
+      if (!original || !original.booking_code) return { decision: { action: "review" }, original };
+      const r = await n8n.moveEvent({ clinicId, row: original, startsAt: row.starts_at, endsAt: row.ends_at, main, ignore: await ignoreFor(clinicId, row) });
+      return { decision: from(r, "rescheduled", "complete"), original };
+    }
+    if (row.check_reason === "cancel" && row.booking_code) {
+      return { decision: from(await n8n.removeEvent({ clinicId, row, main }), "cancelled", "cancelled"), original: null };
+    }
+    return { decision: { action: "review" }, original: null }; // started the old way, before the switch: n8n may have made it
+  };
+
   /** One row: claim it (compare-and-set on check_attempts, so two backends never act on it twice), then decide. */
   const checkOne = async (row) => {
     const clinicId = row.clinic_id;
@@ -672,8 +758,12 @@ const createAppointmentService = ({
 
     let decision;
     let oldStart = null; // a finished reschedule frees this time
+    let original = null; // the booking behind a waiting reschedule
     try {
-      if (row.check_reason === "book") {
+      if (leads()) {
+        ({ decision, original } = await askAgain(row));
+        oldStart = original ? original.starts_at : null;
+      } else if (row.check_reason === "book") {
         const result = await n8n.findAppointment("", row.customer_phone, clinicId);
         const codes = (rules.findRows(result) || []).map((r) => String(r.bookingId || "").trim().toUpperCase()).filter(Boolean);
         let used = [];
@@ -684,9 +774,7 @@ const createAppointmentService = ({
         }
         decision = rules.decideBookCheck({ row, result, timezone: tz, usedCodes: used });
       } else if (row.check_reason === "reschedule") {
-        const { data: original, error } = await db.from("appointments").select(ROW_COLUMNS)
-          .eq("id", row.hold_for).eq("clinic_id", clinicId).maybeSingle();
-        if (error) throw error;
+        original = await originalOf(row);
         oldStart = original ? original.starts_at : null;
         decision = original && original.booking_code
           ? rules.decideRescheduleCheck({ hold: row, result: await n8n.findAppointment(original.booking_code, "", clinicId), timezone: tz })
@@ -699,7 +787,7 @@ const createAppointmentService = ({
         decision = { action: "review" };
       }
     } catch (e) {
-      log.error("booking check: could not read the Sheet", (e && (e.code || e.name)) || "unknown");
+      log.error("booking check: no answer yet", (e && (e.code || e.name)) || "unknown");
       decision = { action: "retry" };
     }
 
@@ -708,7 +796,7 @@ const createAppointmentService = ({
       case "booked":
         if (row.check_reason === "book") {
           try {
-            await setRow(clinicId, row.id, { status: "booked", check_state: "ok", check_reason: null, booking_code: decision.code, calendar_event_id: decision.eventId }, guard);
+            changed(await setRow(clinicId, row.id, { status: "booked", check_state: "ok", check_reason: null, booking_code: decision.code, calendar_event_id: decision.eventId }, guard), "booked");
           } catch (e) {
             if (isUniqueError(e)) return toReview(row); // that Booking ID is already on another row
             throw e;
@@ -721,10 +809,11 @@ const createAppointmentService = ({
         const { error } = await db.rpc("complete_reschedule", { p_clinic_id: clinicId, p_hold_id: row.id });
         if (error) { log.error("booking check: swap failed", error.code || "unknown"); return "retry"; }
         if (oldStart) await tell(onFreed, clinicId, oldStart);
+        if (original) await wasMoved(original, row, decision);
         return "settled";
       }
       case "cancelled":
-        await setRow(clinicId, row.id, { status: "cancelled", check_state: "ok", check_reason: null }, guard);
+        changed(await setRow(clinicId, row.id, { status: "cancelled", check_state: "ok", check_reason: null }, guard), "cancelled");
         await tell(onFreed, clinicId, row.starts_at);
         return "settled";
       case "retry":
@@ -737,7 +826,7 @@ const createAppointmentService = ({
 
   /** One checker round over all businesses. Each row is handled with ITS OWN clinic id. */
   const checkWaiting = async ({ limit = CHECK_BATCH } = {}) => {
-    const before = new Date(now().getTime() - CHECK_AFTER_MS).toISOString();
+    const before = new Date(now().getTime() - (leads() ? ASK_AGAIN_AFTER_MS : CHECK_AFTER_MS)).toISOString();
     const { data, error } = await db.from("appointments").select(ROW_COLUMNS)
       .eq("check_state", "waiting").lt("sent_to_n8n_at", before).order("sent_to_n8n_at", { ascending: true }).limit(limit);
     if (error) throw error;
@@ -795,11 +884,7 @@ const createAppointmentService = ({
     const guard = { check_state: row.check_state };
     const CHANGED = { error: "This booking changed meanwhile. Refresh the list.", status: 409 };
     let original = null; // the booking behind a waiting reschedule, with its old time
-    if (answer === "new_time" && row.hold_for) {
-      const { data, error: e0 } = await db.from("appointments").select("id, starts_at").eq("id", row.hold_for).eq("clinic_id", clinicId).maybeSingle();
-      if (e0) throw e0;
-      original = data;
-    }
+    if (answer === "new_time" && row.hold_for) original = await originalOf(row);
     if (answer === "made") {
       const patch = { status: "booked", check_state: "ok", check_reason: null };
       if (bookingCode !== undefined && bookingCode !== null && bookingCode !== "") {
@@ -808,7 +893,9 @@ const createAppointmentService = ({
         patch.booking_code = c;
       }
       try {
-        if (!await setRow(clinicId, id, patch, guard)) return CHANGED;
+        const saved = await setRow(clinicId, id, patch, guard);
+        if (!saved) return CHANGED;
+        changed(saved, "booked");
       } catch (e) {
         if (isUniqueError(e)) return { error: "Another booking already has that Booking ID.", status: 409 };
         throw e;
@@ -823,13 +910,18 @@ const createAppointmentService = ({
       const { error: e2 } = await db.from("appointments").delete().eq("id", id).eq("clinic_id", clinicId).not("hold_for", "is", null);
       if (e2) throw e2;
     } else if (answer === "cancelled") {
-      if (!await setRow(clinicId, id, { status: "cancelled", check_state: "ok", check_reason: null }, guard)) return CHANGED;
+      const saved = await setRow(clinicId, id, { status: "cancelled", check_state: "ok", check_reason: null }, guard);
+      if (!saved) return CHANGED;
+      changed(saved, "cancelled");
     } else if (!await setRow(clinicId, id, { check_state: "ok", check_reason: null }, guard)) {
       return CHANGED;
     }
     // An answer can free a time: the row's own one, or the old one after a move.
     if (["not_made", "old_time", "cancelled"].includes(answer)) await tell(onFreed, clinicId, row.starts_at);
-    if (answer === "new_time" && original) await tell(onFreed, clinicId, original.starts_at);
+    if (answer === "new_time" && original) {
+      await tell(onFreed, clinicId, original.starts_at);
+      await wasMoved(original, row, null);
+    }
     return { ok: true, row };
   };
 
@@ -840,7 +932,7 @@ const createAppointmentService = ({
   };
 };
 
-module.exports = { createAppointmentService, MESSAGES, CHECK_AFTER_MS, MAX_ATTEMPTS, MAX_SERVICES, ROW_COLUMNS };
+module.exports = { createAppointmentService, MESSAGES, CHECK_AFTER_MS, ASK_AGAIN_AFTER_MS, MAX_ATTEMPTS, MAX_SERVICES, ROW_COLUMNS };
 
 // ─────────────────────────────────────────
 // The real service (Supabase + n8n + admin emails), made on first use
@@ -877,10 +969,15 @@ const getAppointmentService = () => {
   if (!realService) {
     const db = require("../config/supabase");
     realService = createAppointmentService({
-      db, n8n: require("./n8nService"), messageFor: require("./bookingMessageService").createBookingMessageService({ db }).messageFor, notifyAdmins: (clinicId, row) => emailAdmins(db, clinicId, row),
+      db, n8n: require("./bookingEngine").getBookingEngine(), messageFor: require("./bookingMessageService").createBookingMessageService({ db }).messageFor, notifyAdmins: (clinicId, row) => emailAdmins(db, clinicId, row),
       // Asked for when needed, not at the top: the waiting list itself uses this service.
       onFreed: (clinicId, startsAt) => require("./waitingListService").getWaitingListService().timeFreed(clinicId, startsAt),
       onBooked: (clinicId, phone, date) => require("./waitingListService").getWaitingListService().customerBooked(clinicId, phone, date),
+      onChanged: async ({ row, kind }) => {
+        // The message first: the Sheet's row also shows what was sent. A failed message never stops the copy.
+        try { await require("./visitMessageService").getVisitMessageService().announce({ row, kind }); }
+        finally { await require("./sheetCopyService").getSheetCopyService().copy(row.clinic_id, row.id); }
+      },
     });
   }
   return realService;

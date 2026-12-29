@@ -255,8 +255,11 @@ const noShowMessage = (t, row) => {
  * Returns { send: [...], skipped: { reason: count } }. Every row gets at most ONE message per run.
  * Timing windows match a 30-minute (reminders) or 1-hour (review, no-show) n8n schedule; a row that
  * was already sent ('yes') or tried ('failed') is never sent again.
+ * Replyo's own clock (visitMessageService) looks every 5 minutes, so it passes slack 0 (send on time, not up to
+ * 30 minutes early) and quiet = minutes to stay silent after a booking was made, moved or cancelled
+ * ({ first, second, no_show }; the row's changed_at). A row with came_back gets no "book again?" message.
  */
-const planMessages = ({ job, rows, clinic, settings, now = new Date() }) => {
+const planMessages = ({ job, rows, clinic, settings, now = new Date(), slack = 30, quiet = {} }) => {
   const r = reminderRules(settings);
   const t = { ...textsFor({ clinic, settings }), now };
   const send = [];
@@ -268,6 +271,7 @@ const planMessages = ({ job, rows, clinic, settings, now = new Date() }) => {
   if (job === "no_show" && !r.noShowOn) return { send, skipped: { switched_off: rows.length } };
   if (job === "reminder" && !r.first && !r.second) return { send, skipped: { switched_off: rows.length } };
 
+  const tooFresh = (raw, minutes) => Boolean(minutes && raw.changed_at) && now.getTime() - Date.parse(raw.changed_at) < minutes * 60000;
   const seen = new Set();
   for (const raw of rows) {
     const row = cleanRow(raw);
@@ -281,9 +285,10 @@ const planMessages = ({ job, rows, clinic, settings, now = new Date() }) => {
       const left = (row.at.getTime() - now.getTime()) / 60000;
       if (left <= 0) { skip("past"); continue; }
       const sent = (f) => f === "yes" || f === "failed";
-      const secondDue = r.second && left <= r.second + 30 && left > Math.max(10, r.second - 45);
-      const firstFloor = r.second ? r.second + 30 : 10;
-      const firstDue = r.first && left <= r.first + 30 && left > Math.max(r.first - 60, firstFloor);
+      const secondDue = r.second && left <= r.second + slack && left > Math.max(10, r.second - 45);
+      const firstFloor = r.second ? r.second + slack : 10;
+      const firstDue = r.first && left <= r.first + slack && left > Math.max(r.first - 60, firstFloor);
+      if ((secondDue && tooFresh(raw, quiet.second)) || (firstDue && tooFresh(raw, quiet.first))) { skip("just_changed"); continue; }
       if (secondDue && !sent(row.flags.second)) out = { reminder_type: "1hr", ...reminderMessage(t, row) };
       else if (firstDue && !sent(row.flags.first)) out = { reminder_type: "24hr", ...reminderMessage(t, row) };
       else { skip(secondDue || firstDue ? "already_sent" : "not_due"); continue; }
@@ -299,6 +304,8 @@ const planMessages = ({ job, rows, clinic, settings, now = new Date() }) => {
       if (!wanted) { skip("status"); continue; }
       if (row.flags.noShow !== "") { skip("already_sent"); continue; }
       if ((now.getTime() - row.at.getTime()) / 86400000 > NO_SHOW_LATEST_DAYS) { skip("too_old"); continue; }
+      if (raw.came_back) { skip("already_back"); continue; }
+      if (tooFresh(raw, quiet.no_show)) { skip("just_changed"); continue; }
       out = { reminder_type: "no_show", ...noShowMessage(t, row) };
     }
 
@@ -324,5 +331,7 @@ module.exports = {
   timeLabel,
   oneLine,
   cleanRow,
+  actionLink,
+  escapeHtml,
   planMessages,
 };

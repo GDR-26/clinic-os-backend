@@ -52,12 +52,17 @@ const inviteUrl = (email, token) => {
  * sendInvite - emails the link. Returns true/false instead of throwing,
  * so the caller can tell the admin honestly whether the email went out.
  */
-const sendInvite = async ({ email, fullName, role, token }) => {
+const sendInvite = async ({ email, fullName, role, token, clinicId }) => {
+  let businessName = "";
+  try { // the business's name is only decoration: no name, same invite
+    if (clinicId) businessName = ((await supabase.from("clinics").select("name").eq("id", clinicId).maybeSingle()).data || {}).name || "";
+  } catch (e) { businessName = ""; }
   try {
     await emailService.sendInviteEmail({
       to: email,
       name: fullName,
       role,
+      businessName,
       setPasswordUrl: inviteUrl(email, token),
       expiresInHours: INVITE_LINK_HOURS,
     });
@@ -140,6 +145,7 @@ const createUser = async ({ email, fullName, role, phone, clinicId, createdByUse
     fullName,
     role,
     token: invite.token,
+    clinicId,
   });
 
   // Audit log
@@ -447,6 +453,7 @@ const resendInvite = async ({ userId, actor, ipAddress }) => {
     fullName: target.full_name,
     role: target.role,
     token: invite.token,
+    clinicId: target.clinic_id,
   });
 
   await createAuditLog({

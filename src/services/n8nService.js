@@ -26,6 +26,7 @@ if (!N8N_BASE || !N8N_API_KEY) {
 
 // Same uuid-shape rule as the clinic middleware (Postgres uuid, not strict RFC)
 const { normalizeClinicId } = require("../middleware/publicClinic");
+const { inSupabase } = require("../config/bookingStore");
 
 /**
  * N8nClinicContextError - thrown when a call to n8n has no valid clinic.
@@ -70,6 +71,14 @@ class N8nTimeoutError extends Error {
     this.name = "N8nTimeoutError";
   }
 }
+
+/**
+ * True when an error proves that n8n never started the work: workflow switched off or not there (404),
+ * wrong key (401, 403), or nobody reachable at the address. Anything else, a timeout too, is "unknown".
+ */
+const NOT_REACHED = ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN"];
+const certainlyNotDone = (error) => Boolean(error) && ([401, 403, 404].includes(error.status) || NOT_REACHED.includes(error.cause && error.cause.code)
+  || error.name === "N8nClinicContextError");
 
 const callN8n = async (path, method = "POST", body = null, queryParams = {}, clinicId, { timeoutMs } = {}) => {
   // Fail closed BEFORE contacting n8n
@@ -127,7 +136,7 @@ const callN8n = async (path, method = "POST", body = null, queryParams = {}, cli
 
   if (!response.ok) {
     const errorText = await response.text();
-    throw new Error(`n8n error (${response.status}): ${errorText}`);
+    throw Object.assign(new Error(`n8n error (${response.status}): ${errorText}`), { status: response.status });
   }
 
   return await response.json();
@@ -188,11 +197,31 @@ const changeAppointmentLength = async (data, clinicId) => {
  * Answers { status: "sent", wa_message_id } | { status: "refused", code } | { status: "unknown" }.
  */
 const sendStaffMessage = async (data, clinicId) => {
+  if (inSupabase()) return sendWhatsApp({ to: data.to, phone_number_id: data.phone_number_id, message: { type: "text", text: { preview_url: false, body: data.text } } }, clinicId);
   return callN8n("staff-message", "POST", data, {}, clinicId, { timeoutMs: STAFF_MESSAGE_TIMEOUT_MS });
 };
 
+// ─────────────────────────────────────────
+// The new way (BOOKING_STORE, see src/config/bookingStore.js): three small workflows without a business inside
+// ─────────────────────────────────────────
+/** "Replyo Calendar": one Google Calendar event made, moved or removed. Asked by bookingEngine.js only. */
+const calendarEvent = async (data, clinicId) => callN8n("calendar-event", "POST", data, {}, clinicId, { timeoutMs: BOOKING_TIMEOUT_MS });
+
+/**
+ * "Replyo Send Message": one WhatsApp message { to, phone_number_id, message } where message is Meta's own
+ * format (text, interactive...). Same answers as sendStaffMessage.
+ */
+const sendWhatsApp = async (data, clinicId) => callN8n("send-message", "POST", data, {}, clinicId, { timeoutMs: STAFF_MESSAGE_TIMEOUT_MS });
+
+/** "Sheet Spare Copy": writes one booking into the old Google Sheet (only during the change-over). */
+const copyToSheet = async (row, clinicId) => callN8n("sheet-copy", "POST", { row }, {}, clinicId, { timeoutMs: STAFF_MESSAGE_TIMEOUT_MS });
+
 module.exports = {
   callN8n,
+  certainlyNotDone,
+  calendarEvent,
+  sendWhatsApp,
+  copyToSheet,
   sendStaffMessage,
   getAvailableSlots,
   bookAppointment,

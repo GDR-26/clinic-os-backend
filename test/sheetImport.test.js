@@ -25,22 +25,31 @@ const sheetRow = (over = {}) => ({
 });
 
 // ---------- a small fake database ----------
-const makeDb = ({ rows = [], settings = { timezone: TZ }, services = [{ id: CLEAN, name: "Teeth Cleaning", clinic_id: A }], failCode = null } = {}) => {
-  const state = { rows: rows.map((r) => ({ ...r })), inserts: 0 };
+const makeDb = ({ rows = [], settings = { timezone: TZ }, services = [{ id: CLEAN, name: "Teeth Cleaning", clinic_id: A }], failCode = null, messages = [] } = {}) => {
+  const state = { rows: rows.map((r) => ({ ...r })), messages: messages.map((m) => ({ ...m })), inserts: 0, updates: 0 };
   const active = (r) => ["pending", "booked"].includes(r.status);
   const tables = {
     business_settings: () => (settings ? [{ clinic_id: A, ...settings }] : []),
     appointments: () => state.rows,
+    booking_messages: () => state.messages,
     business_catalog_items: () => services.map((s) => ({ item_type: "service", ...s })),
   };
   const from = (table) => {
     const filters = [];
     const q = {
       select: () => q,
+      order: () => q,
+      range: async (a, b) => ({ data: tables[table]().filter((r) => filters.every((f) => f(r))).slice(a, b + 1), error: null }),
+      update: (patch) => { q.patch = patch; return q; },
       eq: (c, v) => { filters.push((r) => String(r[c]).toLowerCase() === String(v).toLowerCase()); return q; },
       maybeSingle: async () => ({ data: tables[table]().filter((r) => filters.every((f) => f(r)))[0] || null, error: null }),
-      then: (ok, bad) => Promise.resolve({ data: tables[table]().filter((r) => filters.every((f) => f(r))), error: null }).then(ok, bad),
+      then: (ok, bad) => {
+        if (q.patch) { const hit = tables[table]().filter((r) => filters.every((f) => f(r))); hit.forEach((r) => Object.assign(r, q.patch)); state.updates += hit.length; return Promise.resolve({ error: null }).then(ok, bad); }
+        return q.read(ok, bad);
+      },
+      read: (ok, bad) => Promise.resolve({ data: tables[table]().filter((r) => filters.every((f) => f(r))), error: null }).then(ok, bad),
       insert: async (row) => {
+        if (table === "booking_messages") { state.messages.push({ ...row }); return { error: null }; }
         state.inserts += 1;
         if (failCode) return { error: { code: failCode } };
         if (state.rows.some((r) => r.clinic_id === row.clinic_id && r.booking_code && r.booking_code === row.booking_code)) return { error: { code: "23505" } };
@@ -285,4 +294,54 @@ test("I13 route: admins only, own business, preview by default, real run audit-l
   assert.strictEqual(r5.statusCode, 502);
   require.cache[svcPath].exports = realSvc;
   require.cache[auditPath].exports = realAudit;
+});
+
+// ---------- comparing with the Sheet before the switch to Supabase ----------
+const mine = (over = {}) => ({
+  id: "r1", clinic_id: A, lane: A, booking_code: "DENT-AAA-0001", status: "booked", check_state: "ok", calendar_event_id: null,
+  starts_at: "2026-12-23T04:30:00+00:00", ends_at: "2026-12-23T05:00:00+00:00", ...over,
+});
+const sync = (sheet, own, messages = []) => imp.planSync({ clinicId: A, sheetRows: sheet, existing: own, messages, timezone: TZ });
+
+test("I14 sync: a missing event id, a visit marked in the Sheet and reminders already sent are brought over", () => {
+  const s = sync([sheetRow({ status: "attended", reminder_24hr_sent: "Yes", reminder_1hr_sent: "failed", review_sent: "", no_show_sent: "no" })], [mine()]);
+  assert.deepStrictEqual(s.updates, [{ id: "r1", booking_code: "DENT-AAA-0001", patch: { calendar_event_id: "ev1", status: "attended" } }]);
+  assert.deepStrictEqual(s.messages.map((m) => [m.appointment_id, m.kind, m.status, m.from_sheet]), [["r1", "first_reminder", "sent", true], ["r1", "second_reminder", "failed", true]]);
+  assert.deepStrictEqual(s.differences, []);
+  assert.strictEqual(s.matched, 1);
+});
+
+test("I15 sync: Replyo's own record is never overwritten; what is different is only listed", () => {
+  assert.deepStrictEqual(sync([sheetRow()], [mine({ calendar_event_id: "mine" })]).updates, []);           // has an id already
+  assert.deepStrictEqual(sync([sheetRow()], [mine(), mine({ id: "r2", booking_code: "K7M4-Q2XP", calendar_event_id: "ev1" })]).updates, []); // that event is another booking's
+  const back = sync([sheetRow({ eventId: "" })], [mine({ status: "cancelled" })]);                            // booked in the Sheet, cancelled here
+  assert.deepStrictEqual([back.updates, back.differences.map((d) => [d.what, d.sheet, d.replyo])], [[], [["status", "booked", "cancelled"]]]);
+  const waiting = sync([sheetRow({ eventId: "", status: "cancelled" })], [mine({ check_state: "waiting" })]); // still being checked
+  assert.deepStrictEqual([waiting.updates.length, waiting.differences.length], [0, 1]);
+  const time = sync([sheetRow({ eventId: "", time: "11:00 am" })], [mine()]);
+  assert.deepStrictEqual([time.updates.length, time.differences[0].what], [0, "time"]);
+});
+
+test("I16 sync: only bookings that are in both are touched; the rest is counted; no names in the answer", async () => {
+  const db = makeDb({ rows: [mine(), mine({ id: "r2", booking_code: "K7M4-Q2XP", starts_at: "2026-12-24T04:30:00+00:00", ends_at: "2026-12-24T05:00:00+00:00" })] });
+  const sheet = [sheetRow({ reminder_24hr_sent: "Yes" })];
+  const s = service(db, sheet);
+  const { summary } = await s.preview(A);
+  assert.deepStrictEqual(summary.sync, { matched: 1, only_in_replyo: 1, event_ids: 1, statuses: 0, messages: 1, differences: [], differences_total: 0 });
+  assert.deepStrictEqual([db.state.updates, db.state.messages.length], [0, 0]); // a preview writes nothing
+  const done = (await s.run(A)).summary;
+  assert.deepStrictEqual([done.sync.event_ids, done.sync.messages, done.sync.not_saved, db.state.rows[0].calendar_event_id, db.state.messages.length], [1, 1, 0, "ev1", 1]);
+  assert.strictEqual((await s.run(A)).summary.sync.messages, 0);                 // again: nothing left to do
+  assert.ok(!/Asha|9876543210|example\.com/.test(JSON.stringify(done)));
+});
+
+test("I17 after the switch the button does nothing any more", async () => {
+  process.env.BOOKING_STORE = "both";
+  try {
+    const { importSheet } = require("../src/controllers/sheetImportController");
+    const res = { statusCode: 200, status(c) { this.statusCode = c; return this; }, json(b) { this.body = b; return this; } };
+    await importSheet({ clinicId: A, body: { confirm: true }, user: { id: "u" } }, res);
+    assert.strictEqual(res.statusCode, 409);
+    assert.match(res.body.message, /spare copy/);
+  } finally { delete process.env.BOOKING_STORE; }
 });

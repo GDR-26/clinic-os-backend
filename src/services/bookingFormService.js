@@ -18,6 +18,7 @@
  * ============================================================
  */
 const bookingRules = require("./bookingRulesService");
+const { inSupabase } = require("../config/bookingStore");
 const calendarRules = require("./calendarRules");
 const { SETTINGS_COLUMNS, todayIn, addDays, isUuid, cleanLine } = require("./businessSettingsService");
 const { staffLabel } = require("./teamService");
@@ -92,6 +93,10 @@ const createBookingFormService = ({ db, n8n, appointments, now = () => new Date(
     if (!a.slots.length) return { slots: [], unreadable: false };
     const { day } = a;
     const main = await appointments.mainCalendar(clinicId);
+    if (!main && inSupabase()) { // no calendar of its own: never look at another one
+      log.error("free times: this business has no main Google calendar");
+      return { slots: [], unreadable: true };
+    }
     const result = await n8n.getAvailableSlots(date, clinicId, {
       hours: day.ranges.join(","), step: day.step, tz_offset: day.offset, duration: a.duration,
       ...(main ? { main_calendar: main, calendars: calendarRules.calendarsOf(a.lanes, main).join(",") } : {}),

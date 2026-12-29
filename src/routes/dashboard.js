@@ -1,8 +1,9 @@
 /**
  * ============================================================
  * FILE: src/routes/dashboard.js
- * PURPOSE: Proxies dashboard booking data from n8n, keeping the
- * n8n webhook URL and secret token entirely server-side.
+ * PURPOSE: Every booking of the business, for Home, Appointments and Insights.
+ *   New way (BOOKING_STORE): straight from Supabase, see bookingListService.js.
+ *   Old way: from the Google Sheet through n8n, keeping the n8n webhook URL and secret token server-side.
  *
  * WHY THIS FILE EXISTS:
  * Previously, the dashboard frontend called the n8n webhook
@@ -27,18 +28,22 @@ const { verifyToken } = require("../middleware/auth");
 const { enforceClinicIsolation } = require("../middleware/clinic");
 const { sendSuccess, sendError, sendServerError } = require("../utils/response");
 const { getAppointmentService } = require("../services/appointmentService");
+const { getBookingListService } = require("../services/bookingListService");
+const { inSupabase } = require("../config/bookingStore");
 
 /**
  * The Sheet doesn't know who a booking is with or how long it takes; our own records do. Adds staff_name,
- * staff_id, starts_at, ends_at and duration_minutes to each row that has a record. If that fails, the
- * list is still shown, without names.
+ * staff_id, starts_at, ends_at and duration_minutes to each row that has a record, and `value` + `service_values` (what the
+ * visit is worth in the business's own price list). If that fails, the list is still shown without them.
  */
 const withPeople = async (clinicId, records) => {
   if (!Array.isArray(records)) return records;
   try {
-    const details = await getAppointmentService().detailsByCode(clinicId);
-    return records.map((r) => {
-      const d = r && r.bookingId ? details.get(String(r.bookingId).trim().toUpperCase()) : null;
+    const [details, value] = await Promise.all([getAppointmentService().detailsByCode(clinicId), getBookingListService().valuesFor(clinicId)]);
+    return records.map((raw) => {
+      const d = raw && raw.bookingId ? details.get(String(raw.bookingId).trim().toUpperCase()) : null;
+      const visit = { ...d, service_name: raw && raw.service };
+      const r = { ...raw, value: value(visit), service_values: value.parts(visit) };
       return d ? { ...r, staff_id: d.team_member_id, staff_name: d.staff_name, starts_at: d.starts_at, ends_at: d.ends_at, duration_minutes: d.duration_minutes } : r;
     });
   } catch (error) {
@@ -52,6 +57,10 @@ router.get("/", verifyToken, enforceClinicIsolation, async (req, res) => {
   try {
     if (!req.clinicId) {
       return sendError(res, "No clinic selected.", 400);
+    }
+
+    if (inSupabase()) {
+      return sendSuccess(res, "Dashboard data retrieved", { records: await getBookingListService().list(req.clinicId), configured: true });
     }
 
     // Look up this clinic's webhook URL + token — server-side only,

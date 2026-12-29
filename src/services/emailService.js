@@ -69,7 +69,7 @@ const sendPasswordResetEmail = async ({ to, name, resetUrl, expiresInHours }) =>
   const html = `
     <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
       <div style="background: #00897B; padding: 24px; text-align: center; border-radius: 8px 8px 0 0;">
-        <h1 style="color: white; margin: 0;">🦷 Smile Dental</h1>
+        <h1 style="color: white; margin: 0;">Replyo</h1>
       </div>
       <div style="background: #f9f9f9; padding: 32px; border-radius: 0 0 8px 8px;">
         <h2 style="color: #1a1a2e;">Password Reset Request</h2>
@@ -96,7 +96,7 @@ const sendPasswordResetEmail = async ({ to, name, resetUrl, expiresInHours }) =>
 
   await sendEmail({
     to,
-    subject: "Reset Your Smile Dental Password",
+    subject: "Reset your Replyo password",
     html,
   });
 };
@@ -106,19 +106,20 @@ const sendPasswordResetEmail = async ({ to, name, resetUrl, expiresInHours }) =>
  * Replaces the old welcome email that contained a temporary password.
  * The link is one-time and expires; we never email a password.
  */
-const sendInviteEmail = async ({ to, name, role, setPasswordUrl, expiresInHours }) => {
+const sendInviteEmail = async ({ to, name, role, businessName = "", setPasswordUrl, expiresInHours }) => {
   const safeName = escapeHtml(name);
+  const safeBusiness = escapeHtml(businessName);
   const safeRole = escapeHtml(role);
   const safeUrl = escapeHtml(setPasswordUrl);
   const html = `
     <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
       <div style="background: #00897B; padding: 24px; text-align: center; border-radius: 8px 8px 0 0;">
-        <h1 style="color: white; margin: 0;">Smile Dental</h1>
+        <h1 style="color: white; margin: 0;">${safeBusiness || "Replyo"}</h1>
       </div>
       <div style="background: #f9f9f9; padding: 32px; border-radius: 0 0 8px 8px;">
         <h2 style="color: #1a1a2e;">You have been added to the team</h2>
         <p>Hi ${safeName},</p>
-        <p>An account has been created for you with the role: <strong>${safeRole}</strong>.</p>
+        <p>An account in Replyo has been created for you${safeBusiness ? ` at <strong>${safeBusiness}</strong>` : ""} with the role: <strong>${safeRole}</strong>.</p>
         <p>Click the button below to choose your own password:</p>
         <div style="text-align: center; margin: 32px 0;">
           <a href="${safeUrl}"
@@ -129,7 +130,7 @@ const sendInviteEmail = async ({ to, name, role, setPasswordUrl, expiresInHours 
         </div>
         <p style="color: #666; font-size: 14px;">
           This link works once and expires in ${Number(expiresInHours)} hours.
-          If it has expired, ask your clinic admin to resend the invite.
+          If it has expired, ask your admin to resend the invite.
           If you were not expecting this email, you can ignore it.
         </p>
         <p style="color: #666; font-size: 12px; margin-top: 24px;">
@@ -142,7 +143,7 @@ const sendInviteEmail = async ({ to, name, role, setPasswordUrl, expiresInHours 
 
   await sendEmail({
     to,
-    subject: "Set your password for Smile Dental",
+    subject: "Set your password for Replyo",
     html,
   });
 };

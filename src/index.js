@@ -1,7 +1,7 @@
 /**
  * ============================================================
  * FILE: src/index.js
- * PURPOSE: Main entry point for the Smile Dental Backend API
+ * PURPOSE: Main entry point for the Replyo backend API
  *
  * WHY THIS FILE EXISTS:
  * This is where our Express server starts. It:
@@ -46,6 +46,8 @@ const { internalAuth } = require("./middleware/internalAuth");
 const { startKnowledgeWorkerIfEnabled } = require("./services/knowledgeWorker");
 const { startBookingCheckerIfEnabled } = require("./services/appointmentService");
 const { getWaitingListService } = require("./services/waitingListService");
+const { getVisitMessageService } = require("./services/visitMessageService");
+const { bookingStore } = require("./config/bookingStore");
 
 // Import auth middleware — protects routes that need login
 const { verifyToken } = require("./middleware/auth");
@@ -97,7 +99,7 @@ app.use(globalRateLimiter);
 app.get("/health", (req, res) => {
   res.status(200).json({
     success: true,
-    message: "Smile Dental API is running",
+    message: "Replyo API is running",
     environment: process.env.NODE_ENV,
     timestamp: new Date().toISOString(),
   });
@@ -163,7 +165,8 @@ app.use((err, req, res, next) => {
 const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, () => {
-  console.log(`\n🦷 Smile Dental Backend`);
+  console.log(`\nReplyo backend`);
+  console.log(`Bookings are kept in: ${bookingStore()}`);
   console.log(`✅ Server running on port ${PORT}`);
   console.log(`🌍 Environment: ${process.env.NODE_ENV}`);
   console.log(`📡 Health check: http://localhost:${PORT}/health\n`);
@@ -185,7 +188,8 @@ if (knowledgeWorker) {
 // Booking checker (multi-staff Part 2): every 5 minutes it settles bookings whose n8n outcome was
 // unknown, from evidence only (never frees a time on a guess). On unless RUN_BOOKING_CHECKER=false.
 // The same clock looks after the waiting list (days still to check, old rows and links deleted).
-startBookingCheckerIfEnabled(process.env, { alsoRun: [() => getWaitingListService().round()] });
+// New way (BOOKING_STORE): reminders, review requests and "book again?" messages go out on this clock too.
+startBookingCheckerIfEnabled(process.env, { alsoRun: [() => getWaitingListService().round(), () => getVisitMessageService().sendDue()] });
 
 
 module.exports = app;
