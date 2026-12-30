@@ -145,6 +145,7 @@ const internalChat = async (req, res) => {
  * AI itself just made must not stop the AI's own "I've passed this to our team" answer.
  * n8n also sends the finished answer: `reply` is the text to send instead when it promises a discount, a price
  * that isn't on the list, a dose, a strange link or shows Replyo's inside (aiGuardService.js); null = it is fine.
+ * `found` (optional) = what knowledge_search gave the AI for this answer, so that fees from the business's own documents are known.
  */
 const mayReply = async (req, res) => {
   try {
@@ -157,7 +158,7 @@ const mayReply = async (req, res) => {
     const answer = req.body.answer;
     let reply = null;
     if (mayReplyNow && !clearlyFine(answer)) { // prices and settings are only read when the answer names a price, an offer, a link ...
-      const checked = checkAnswer(answer, await answerFacts(c.clinic.id, c.chat.id));
+      const checked = checkAnswer(answer, await answerFacts(c.clinic.id, c.chat.id, req.body.found));
       reply = checked.reply;
       if (reply) console.error("ai answer replaced:", checked.problem); // the kind only, never the text
     }
