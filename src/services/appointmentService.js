@@ -257,6 +257,24 @@ const createAppointmentService = ({
       .flatMap((r) => [r.id, r.booking_code, r.calendar_event_id]).filter(Boolean).join(",");
   };
 
+  /**
+   * askCalendar - the new way's question to Google. When many people book in the same second, somebody
+   * else's event can reach the main calendar after our list of "not mine" events was made, and a free
+   * person then looks taken. So after "slot_taken" the list is made again; only if it changed, ask again.
+   * Safe to repeat: "slot_taken" means nothing was written.
+   */
+  const askCalendar = async (clinicId, row, ask) => {
+    let ignore = await ignoreFor(clinicId, row);
+    let result = await ask(ignore);
+    for (let i = 0; i < 2 && result && result.status === "slot_taken"; i++) {
+      const known = new Set(ignore.split(","));
+      ignore = await ignoreFor(clinicId, row);
+      if (!ignore.split(",").some((id) => !known.has(id))) break;
+      result = await ask(ignore);
+    }
+    return result;
+  };
+
   // ─────────────────────────────────────────
   // Free times
   // ─────────────────────────────────────────
@@ -386,7 +404,7 @@ const createAppointmentService = ({
     let result;
     let outcome;
     try {
-      result = leads() ? await n8n.makeEvent({ clinicId, row, main, ignore: await ignoreFor(clinicId, row) }) : await n8n.bookAppointment({
+      result = leads() ? await askCalendar(clinicId, row, (ignore) => n8n.makeEvent({ clinicId, row, main, ignore })) : await n8n.bookAppointment({
         name: fields.name, phone, booking_time: fields.booking_time, service: fields.service, mail: fields.mail || "",
         // Real length, the person, and the calendars: calendar_id = where the event goes (empty = main).
         end_time: row.ends_at, duration_minutes: row.duration_minutes, staff_name: row.staff_name || "",
@@ -476,9 +494,9 @@ const createAppointmentService = ({
     let result;
     let outcome;
     try {
-      result = leads() ? await n8n.moveEvent({
-        clinicId, row, startsAt: hold.starts_at, endsAt: hold.ends_at, main: await mainCalendar(clinicId), ignore: await ignoreFor(clinicId, hold),
-      }) : await n8n.rescheduleAppointment({
+      result = leads() ? await askCalendar(clinicId, hold, async (ignore) => n8n.moveEvent({
+        clinicId, row, startsAt: hold.starts_at, endsAt: hold.ends_at, main: await mainCalendar(clinicId), ignore,
+      })) : await n8n.rescheduleAppointment({
         ...n8nPayload, end_time: hold.ends_at, calendar_id: row.calendar_id || "", appointment_id: row.id,
         main_calendar: await mainCalendar(clinicId), ignore: await ignoreFor(clinicId, hold),
         confirmation: await confirmationOf(clinicId, hold, "moved", row.booking_code),
@@ -542,7 +560,15 @@ const createAppointmentService = ({
       await setRow(clinicId, row.id, { check_state: "waiting", check_reason: "cancel", check_attempts: 0, sent_to_n8n_at: now().toISOString() });
       return { kind: "confirming", message: MESSAGES.cancel_confirming };
     }
-    changed(await setRow(clinicId, row.id, { status: "cancelled", check_state: "ok", check_reason: null }), "cancelled");
+    // Several cancels at the same moment: only the one that really changed the booking tells the customer.
+    const patch = { status: "cancelled", check_state: "ok", check_reason: null };
+    let saved = await setRow(clinicId, row.id, patch, { status: row.status });
+    if (!saved) {
+      const current = await findByCode(clinicId, bookingCode);
+      if (current && current.status === "cancelled") return { kind: "done", result };
+      saved = await setRow(clinicId, row.id, patch);
+    }
+    changed(saved, "cancelled");
     await tell(onFreed, clinicId, row.starts_at);
     return { kind: "done", result };
   };
@@ -730,13 +756,13 @@ const createAppointmentService = ({
     const main = await mainCalendar(clinicId);
     const from = (r, done, action) => (r.status === done ? { action, eventId: r.eventId } : { action: r.status === "slot_taken" ? "review" : "retry" });
     if (row.check_reason === "book" && row.booking_code) {
-      const r = await n8n.makeEvent({ clinicId, row, main, ignore: await ignoreFor(clinicId, row) });
+      const r = await askCalendar(clinicId, row, (ignore) => n8n.makeEvent({ clinicId, row, main, ignore }));
       return { decision: { ...from(r, "booked", "booked"), code: row.booking_code }, original: null };
     }
     if (row.check_reason === "reschedule") {
       const original = await originalOf(row);
       if (!original || !original.booking_code) return { decision: { action: "review" }, original };
-      const r = await n8n.moveEvent({ clinicId, row: original, startsAt: row.starts_at, endsAt: row.ends_at, main, ignore: await ignoreFor(clinicId, row) });
+      const r = await askCalendar(clinicId, row, (ignore) => n8n.moveEvent({ clinicId, row: original, startsAt: row.starts_at, endsAt: row.ends_at, main, ignore }));
       return { decision: from(r, "rescheduled", "complete"), original };
     }
     if (row.check_reason === "cancel" && row.booking_code) {

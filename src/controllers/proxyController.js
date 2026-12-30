@@ -4,12 +4,12 @@
  */
 
 const n8nService = require("../services/n8nService");
-const { validateRequired, validateDate, validatePhone } = require("../utils/validators");
+const { validateRequired, validateDate, validatePhone, validateEmail } = require("../utils/validators");
 const { sendSuccess, sendError, sendServerError } = require("../utils/response");
 const { bookingRateLimiter } = require("../config/rateLimit");
 const { createAuditLog, AUDIT_ACTIONS, getClientIp } = require("../middleware/audit");
 const supabase = require("../config/supabase");
-const { SETTINGS_COLUMNS, todayIn } = require("../services/businessSettingsService");
+const { SETTINGS_COLUMNS, todayIn, cleanLine } = require("../services/businessSettingsService");
 const bookingRules = require("../services/bookingRulesService");
 // Multi-staff Part 2: the booking record (Supabase first, then n8n). See src/services/appointmentService.js.
 const { getAppointmentService, MESSAGES: BOOKING_MESSAGES } = require("../services/appointmentService");
@@ -161,7 +161,7 @@ const getBookingInfo = async (req, res) => {
  */
 const bookAppointment = async (req, res) => {
   try {
-    const { name, phone, booking_time, service, mail } = req.body;
+    const { phone, booking_time, mail } = req.body;
 
     const requiredCheck = validateRequired(req.body, ["name", "phone", "booking_time", "service"]);
     if (!requiredCheck.valid) return sendError(res, requiredCheck.message);
@@ -169,12 +169,24 @@ const bookAppointment = async (req, res) => {
     const phoneCheck = validatePhone(phone);
     if (!phoneCheck.valid) return sendError(res, phoneCheck.message);
 
+    // Anyone on the internet can fill these in, and staff read them: plain text only, no HTML
+    const cleanName = cleanLine(req.body.name, "Name", 80, { required: true });
+    if (cleanName.error) return sendError(res, cleanName.error);
+    const cleanService = cleanLine(req.body.service, "Service", 120, { required: true });
+    if (cleanService.error) return sendError(res, cleanService.error);
+    if (mail) {
+      const mailCheck = validateEmail(mail);
+      if (!mailCheck.valid) return sendError(res, mailCheck.message);
+    }
+    const name = cleanName.value;
+    const service = cleanService.value;
+
     const rules = await rulesForTime(req, res, booking_time);
     if (!rules) return undefined;
 
     const out = await getAppointmentService().book({
       clinicId: clinicForRequest(req), booking: rules, notice: noticeFor(req),
-      fields: { name, phone, booking_time, service, mail: mail || "" },
+      fields: { name, phone, booking_time, service, mail: mail ? mail.trim() : "" },
       source: req.user ? "staff" : "form", userId: req.user ? req.user.id : null,
     });
     if (out.kind === "confirming") return sendWaiting(res, out);

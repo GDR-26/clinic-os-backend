@@ -30,6 +30,7 @@
  */
 
 const { EmbeddingError } = require("./embeddingService");
+const { talksToTheAi } = require("./aiGuardService");
 
 const REQUIRED_DIMENSIONS = 1536;
 const DB_HARD_MAX_LIMIT = 20; // the database function clamps to 20 as well
@@ -201,6 +202,10 @@ const createRetrievalService = ({ supabase, embedder, config = readSearchConfig(
       const shaped = shapeRow(row);
       if (!shaped) {
         logger.error("retrieval: a search row failed validation and was dropped");
+        continue;
+      }
+      if (talksToTheAi(`${shaped.document_title}\n${shaped.content}`)) {
+        logger.error("retrieval: a section that gives orders to the AI was left out");
         continue;
       }
       results.push(shaped);

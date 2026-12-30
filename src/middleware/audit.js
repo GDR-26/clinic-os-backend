@@ -125,12 +125,9 @@ const createAuditLog = async ({
  * Handles cases where server is behind a proxy (like Railway)
  */
 const getClientIp = (req) => {
-  return (
-    req.headers["x-forwarded-for"]?.split(",")[0] ||
-    req.headers["x-real-ip"] ||
-    req.connection?.remoteAddress ||
-    "unknown"
-  );
+  // req.ip follows "trust proxy" (src/index.js): the address Railway saw. The first entry of
+  // x-forwarded-for is written by the caller, so anyone could invent it.
+  return req.ip || req.connection?.remoteAddress || "unknown";
 };
 
 /**

@@ -16,6 +16,7 @@ const { v4: uuidv4 } = require("uuid");
 const supabase = require("../config/supabase");
 const emailService = require("./emailService");
 const { createAuditLog, AUDIT_ACTIONS } = require("../middleware/audit");
+const { cleanLine } = require("./businessSettingsService");
 
 // ─────────────────────────────────────────
 // INVITE LINKS ("Set your password")
@@ -98,6 +99,8 @@ const getClinicUsers = async (clinicId) => {
  * createUser - Creates a new user account
  */
 const createUser = async ({ email, fullName, role, phone, clinicId, createdByUserId, ipAddress }) => {
+  const details = cleanDetails({ full_name: fullName, phone: phone || null });
+
   // Check email not already taken
   const { data: existing } = await supabase
     .from("users")
@@ -119,9 +122,9 @@ const createUser = async ({ email, fullName, role, phone, clinicId, createdByUse
     id: uuidv4(),
     email: email.toLowerCase().trim(),
     password_hash: lockedPasswordHash,
-    full_name: fullName,
+    full_name: details.full_name,
     role,
-    phone: phone || null,
+    phone: details.phone,
     clinic_id: clinicId,
     status: "active",
     failed_attempts: 0,
@@ -142,7 +145,7 @@ const createUser = async ({ email, fullName, role, phone, clinicId, createdByUse
   // exists and the admin can press "Resend invite".
   const inviteEmailSent = await sendInvite({
     email: user.email,
-    fullName,
+    fullName: details.full_name,
     role,
     token: invite.token,
     clinicId,
@@ -155,7 +158,7 @@ const createUser = async ({ email, fullName, role, phone, clinicId, createdByUse
     clinicId,
     entityType: "user",
     entityId: user.id,
-    details: { email, role, fullName, inviteEmailSent },
+    details: { email, role, fullName: details.full_name, inviteEmailSent },
   });
 
   return { user, inviteEmailSent };
@@ -260,6 +263,20 @@ const assertNotLastActiveAdmin = async (target) => {
   }
 };
 
+/** Name and phone of a team member as plain text (no HTML); only the ones given. Throws a 400 with the reason. */
+const cleanDetails = (given) => {
+  const out = {};
+  const take = (key, label, max, options) => {
+    if (given[key] === undefined) return;
+    const { value, error } = cleanLine(given[key], label, max, options);
+    if (error) throw new UserAccessError(error, 400);
+    out[key] = value;
+  };
+  take("full_name", "Name", 80, { required: true });
+  take("phone", "Phone number", 30);
+  return out;
+};
+
 /**
  * updateUser - Updates user details (full_name, phone, role)
  */
@@ -278,6 +295,8 @@ const updateUser = async ({ userId, updates, updatedByUserId, actor, clinicId, i
   if (Object.keys(filteredUpdates).length === 0) {
     throw new UserAccessError("No valid fields to update.", 400);
   }
+
+  Object.assign(filteredUpdates, cleanDetails(filteredUpdates));
 
   const target = await loadManageableUser(userId, who);
 

@@ -72,6 +72,7 @@ const createUser = async (req, res) => {
       : "Account created, but the invite email could not be sent. Use 'Resend invite' to try again.";
     sendSuccess(res, message, { user, invite_email_sent: inviteEmailSent }, 201);
   } catch (error) {
+    if (sendAccessError(res, error)) return;
     if (error.message.includes("already exists")) {
       return sendError(res, error.message, 409);
     }

@@ -36,6 +36,35 @@ const MAX_FAILED_ATTEMPTS = 5;          // Lock account after 5 failures
 const LOCK_DURATION_MINUTES = 30;        // Lock for 30 minutes
 const RESET_TOKEN_EXPIRES_HOURS = 1;     // Password reset link valid for 1 hour
 
+// One answer for every failed login. A different text for "no such email", "wrong password" or
+// "locked" would tell a stranger which email addresses have an account.
+const LOGIN_FAILED = `Invalid email or password. After ${MAX_FAILED_ATTEMPTS} wrong tries an account is locked for ${LOCK_DURATION_MINUTES} minutes. You can also reset your password.`;
+// Compared when there is no account (or it is locked), so the answer takes as long as a real check.
+const NOBODYS_HASH = bcrypt.hashSync(uuidv4(), 12);
+
+// A refresh token is "<row id>.<secret>": the id finds ONE row, so ONE hash is compared.
+// Before, a request without a login compared the hashes of everybody's sessions (about 70 ms each).
+const REFRESH_TOKEN = /^([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
+const readRefreshToken = (value) => {
+  const m = typeof value === "string" ? REFRESH_TOKEN.exec(value) : null;
+  return m ? { id: m[1], secret: m[2] } : null;
+};
+
+/** Saves a new session and returns the token for the app. Only the secret's hash is stored. */
+const newRefreshToken = async (userId) => {
+  const id = uuidv4();
+  const secret = uuidv4();
+  const days = parseInt(process.env.REFRESH_TOKEN_EXPIRES_DAYS || 30);
+  await supabase.from("refresh_tokens").insert({
+    id,
+    user_id: userId,
+    token_hash: await bcrypt.hash(secret, 10),
+    expires_at: new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString(),
+    created_at: new Date().toISOString(),
+  });
+  return `${id}.${secret}`;
+};
+
 /**
  * loginUser - Validates credentials and issues JWT tokens
  *
@@ -47,10 +76,6 @@ const RESET_TOKEN_EXPIRES_HOURS = 1;     // Password reset link valid for 1 hour
 const loginUser = async (email, password, ipAddress) => {
   // ── Step 1: Find user by email ──
   const cleanEmail = email.toLowerCase().trim();
-
-  const { data: allUsers, error: allError } = await supabase
-    .from("users")
-    .select("id, email, role");
 
   const { data: user, error: userError } = await supabase
     .from("users")
@@ -64,25 +89,24 @@ const loginUser = async (email, password, ipAddress) => {
       details: { email, reason: "user_not_found" },
       ipAddress,
     });
-    throw new Error("Invalid email or password.");
+    await bcrypt.compare(password, NOBODYS_HASH);
+    throw new Error(LOGIN_FAILED);
   }
 
-  // ── Step 2: Check if account is disabled ──
-  if (user.status === "disabled") {
-    throw new Error("Your account has been disabled. Please contact your administrator.");
-  }
-
-  // ── Step 3: Check if account is locked (too many failed attempts) ──
+  // ── Step 2: Locked (too many failed attempts)? Same answer as a wrong password ──
   if (user.locked_until && new Date(user.locked_until) > new Date()) {
-    const minutesLeft = Math.ceil(
-      (new Date(user.locked_until) - new Date()) / 60000
-    );
-    throw new Error(
-      `Account temporarily locked due to too many failed attempts. Try again in ${minutesLeft} minutes.`
-    );
+    await createAuditLog({
+      action: AUDIT_ACTIONS.LOGIN_FAILED,
+      userId: user.id,
+      clinicId: user.clinic_id,
+      details: { reason: "account_locked" },
+      ipAddress,
+    });
+    await bcrypt.compare(password, NOBODYS_HASH);
+    throw new Error(LOGIN_FAILED);
   }
 
-  // ── Step 4: Verify password ──
+  // ── Step 3: Verify password ──
   const isPasswordValid = await bcrypt.compare(password, user.password_hash);
 
   if (!isPasswordValid) {
@@ -120,15 +144,12 @@ const loginUser = async (email, password, ipAddress) => {
       ipAddress,
     });
 
-    const attemptsLeft = MAX_FAILED_ATTEMPTS - newFailedAttempts;
-    if (attemptsLeft > 0) {
-      throw new Error(
-        `Invalid email or password. ${attemptsLeft} attempt(s) remaining before account lock.`
-      );
-    }
-    throw new Error(
-      `Account locked for ${LOCK_DURATION_MINUTES} minutes due to too many failed attempts.`
-    );
+    throw new Error(LOGIN_FAILED);
+  }
+
+  // ── Step 4: Disabled? Said only to someone who knows the password ──
+  if (user.status === "disabled") {
+    throw new Error("Your account has been disabled. Please contact your administrator.");
   }
 
   // ── Step 5: Reset failed attempts on successful login ──
@@ -154,21 +175,7 @@ const loginUser = async (email, password, ipAddress) => {
   );
 
   // ── Step 7: Generate refresh token ──
-  const refreshTokenValue = uuidv4();
-  const refreshTokenHash = await bcrypt.hash(refreshTokenValue, 10);
-  const refreshTokenExpiry = new Date(
-    Date.now() +
-      parseInt(process.env.REFRESH_TOKEN_EXPIRES_DAYS || 30) * 24 * 60 * 60 * 1000
-  );
-
-  // Store refresh token in database
-  await supabase.from("refresh_tokens").insert({
-    id: uuidv4(),
-    user_id: user.id,
-    token_hash: refreshTokenHash,
-    expires_at: refreshTokenExpiry.toISOString(),
-    created_at: new Date().toISOString(),
-  });
+  const refreshTokenValue = await newRefreshToken(user.id);
 
   // ── Step 8: Log successful login ──
   await createAuditLog({
@@ -203,27 +210,20 @@ const refreshAccessToken = async (refreshTokenValue) => {
     throw new Error("Refresh token is required.");
   }
 
-  // Get all non-expired refresh tokens
-  const { data: tokens, error } = await supabase
+  // Tokens from before this format are refused: those people sign in once more.
+  const parts = readRefreshToken(refreshTokenValue);
+  if (!parts) {
+    throw new Error("Invalid or expired refresh token. Please log in again.");
+  }
+
+  const { data: matchedToken, error } = await supabase
     .from("refresh_tokens")
     .select("*, users(*)")
-    .gt("expires_at", new Date().toISOString());
+    .eq("id", parts.id)
+    .gt("expires_at", new Date().toISOString())
+    .maybeSingle();
 
-  if (error || !tokens || tokens.length === 0) {
-    throw new Error("Invalid or expired refresh token.");
-  }
-
-  // Find matching token by comparing hash
-  let matchedToken = null;
-  for (const token of tokens) {
-    const isMatch = await bcrypt.compare(refreshTokenValue, token.token_hash);
-    if (isMatch) {
-      matchedToken = token;
-      break;
-    }
-  }
-
-  if (!matchedToken) {
+  if (error || !matchedToken || !matchedToken.users || !(await bcrypt.compare(parts.secret, matchedToken.token_hash))) {
     throw new Error("Invalid or expired refresh token. Please log in again.");
   }
 
@@ -250,20 +250,7 @@ const refreshAccessToken = async (refreshTokenValue) => {
   // This is a security best practice — each refresh token can only be used once
   await supabase.from("refresh_tokens").delete().eq("id", matchedToken.id);
 
-  const newRefreshTokenValue = uuidv4();
-  const newRefreshTokenHash = await bcrypt.hash(newRefreshTokenValue, 10);
-  const newExpiry = new Date(
-    Date.now() +
-      parseInt(process.env.REFRESH_TOKEN_EXPIRES_DAYS || 30) * 24 * 60 * 60 * 1000
-  );
-
-  await supabase.from("refresh_tokens").insert({
-    id: uuidv4(),
-    user_id: user.id,
-    token_hash: newRefreshTokenHash,
-    expires_at: newExpiry.toISOString(),
-    created_at: new Date().toISOString(),
-  });
+  const newRefreshTokenValue = await newRefreshToken(user.id);
 
   return {
     accessToken: newAccessToken,
@@ -277,21 +264,10 @@ const refreshAccessToken = async (refreshTokenValue) => {
 const logoutUser = async (refreshTokenValue, userId, ipAddress) => {
   if (!refreshTokenValue) return;
 
-  // Get all tokens for this user
-  const { data: tokens } = await supabase
-    .from("refresh_tokens")
-    .select("*")
-    .eq("user_id", userId);
-
-  // Find and delete the matching token
-  if (tokens) {
-    for (const token of tokens) {
-      const isMatch = await bcrypt.compare(refreshTokenValue, token.token_hash);
-      if (isMatch) {
-        await supabase.from("refresh_tokens").delete().eq("id", token.id);
-        break;
-      }
-    }
+  // Remove this session (only the signed-in user's own)
+  const parts = readRefreshToken(refreshTokenValue);
+  if (parts) {
+    await supabase.from("refresh_tokens").delete().eq("id", parts.id).eq("user_id", userId);
   }
 
   // Log logout

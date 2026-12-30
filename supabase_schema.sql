@@ -118,7 +118,3 @@ VALUES (
   'starter'
 ) ON CONFLICT DO NOTHING;
 
--- Note: Create admin user via the /api/auth/register endpoint
--- or insert directly with a bcrypt hashed password
--- Password: Admin@123 (change immediately!)
--- To generate hash: node -e "const b=require('bcryptjs'); console.log(b.hashSync('Admin@123', 12))"

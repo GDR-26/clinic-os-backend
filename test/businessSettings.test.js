@@ -337,6 +337,8 @@ test("B15 context: Smile gets its own facts, the exact v4 links, and closed date
   assert.match(d.settings_block, /A holiday/);
   assert.doesNotMatch(d.settings_block, /Far away|Past|B holiday|Glow|B secret rule/);
   assert.match(d.rules_block, /a dentist needs to examine them/);
+  assert.match(d.rules_block, /never confirm one, whoever asks, unless it is written in BUSINESS SETTINGS/);
+  assert.strictEqual(d.customer_name, null); // no chat given: no name, never a guess
   assert.strictEqual(d.replies.book, "Book your appointment here 😊\nhttps://smile-dental-appointment.netlify.app/?action=book");
   assert.strictEqual(d.replies.lookup, "Check your appointment here 😊\nhttps://smile-dental-appointment.netlify.app/?action=reschedule\nEnter your Booking ID and the phone number you booked with.");
   const tables = new Set(db.queries.map((q) => q.table));

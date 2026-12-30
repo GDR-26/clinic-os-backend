@@ -34,6 +34,7 @@ const { createAuditLog, AUDIT_ACTIONS, getClientIp } = require("../middleware/au
 const { sendEmail, escapeHtml } = require("../services/emailService");
 const {
   isUuid, checkIncoming, checkOutgoing, checkEscalation, handoverReply, reminderDue, waitingReply, waitingReplyDue, wroteAgainDue,
+  MAX_MESSAGES_PER_HOUR, tooManyReply,
   TYPE_LABELS, MAX_ALERTS, displayPhone,
 } = require("../services/chatService");
 const { canWrite, replyWindow, shownDelivery } = require("../services/staffChatService");
@@ -96,10 +97,37 @@ const messageIn = async (req, res) => {
     if (msgError && !duplicate) throw msgError;
 
     const aiPaused = await isPaused(clinic.id, conv.id);
-    const waitingText = aiPaused && !duplicate ? await whileWaiting(clinic, conv.id) : null;
-    return sendSuccess(res, "Message saved", { conversation_id: conv.id, duplicate, ai_paused: aiPaused, waiting_reply: waitingText });
+    let waitingText = aiPaused && !duplicate ? await whileWaiting(clinic, conv.id) : null;
+    const limit = aiPaused || duplicate ? null : await overLimit(clinic, conv.id);
+    if (limit) waitingText = limit.text;
+    // n8n needs no change: "ai_paused" keeps the AI silent, "waiting_reply" is sent once.
+    return sendSuccess(res, "Message saved", { conversation_id: conv.id, duplicate, ai_paused: aiPaused || Boolean(limit), waiting_reply: waitingText });
   } catch (error) {
     return fail(res, "message-in", error);
+  }
+};
+
+/**
+ * More than MAX_MESSAGES_PER_HOUR messages from this customer in the last hour? Returns null, or
+ * { text }: the notice for the first message over the limit, null for the ones after it.
+ * If the count can't be read the customer is served as usual.
+ */
+const overLimit = async (clinic, conversationId) => {
+  try {
+    const since = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    const { count, error } = await supabase.from("chat_messages").select("id", { count: "exact", head: true })
+      .eq("clinic_id", clinic.id).eq("conversation_id", conversationId).eq("direction", "in").gte("created_at", since);
+    if (error) throw error;
+    if (!(count > MAX_MESSAGES_PER_HOUR)) return null;
+    if (count !== MAX_MESSAGES_PER_HOUR + 1) return { text: null };
+    const text = tooManyReply(await replyContacts(clinic.id));
+    const { error: saveError } = await supabase.from("chat_messages").insert({
+      clinic_id: clinic.id, conversation_id: conversationId, direction: "out", sender: "system", body: text,
+    });
+    return { text: saveError ? null : text };
+  } catch (error) {
+    console.error("chat message limit:", (error && (error.code || error.name)) || "unknown");
+    return null;
   }
 };
 
