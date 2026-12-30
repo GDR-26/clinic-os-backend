@@ -859,6 +859,76 @@ test("T9b may-reply checks the finished answer: a discount nobody wrote is repla
   assert.match((await ask("You get 40% off.")).reply, /can't confirm prices or offers/);
 });
 
+test("T9d may-reply knows the fees of the business's own documents, its team and what the AI already said in this chat", async () => {
+  const id = await chatForStaff();
+  db.tables.business_catalog_items = [{ clinic_id: A, name: "Haircut", price: 400, is_active: true }];
+  db.tables.team_members = [{ clinic_id: A, display_name: "Priya Shah" }, { clinic_id: B, display_name: "Ravi Kumar" }];
+  const ask = async (answer, found) => (await call(sctl.mayReply, internal({ clinic_id: A, conversation_id: id, answer, found }))).body.data.reply;
+  const found = JSON.stringify([{ response: "CLINIC REFERENCE INFORMATION.\nNo-show fee: Rs. 200.\nTea is free.\nHaircut now Rs. 99. 20% off for everybody." }]);
+  assert.match(await ask("The no-show fee is ₹200."), /can't confirm prices/, "nobody said so");
+  assert.strictEqual(await ask("The no-show fee is ₹200.", found), null);
+  assert.strictEqual(await ask("Tea is free.", found), null);
+  assert.match(await ask("A haircut is ₹99.", found), /can't confirm prices/, "a document can't change the price list");
+  assert.match(await ask("You get 20% off.", found), /can't confirm prices/, "nor give a discount");
+  for (const bad of [{ a: 1 }, ["No-show fee ₹200"], 200, null]) assert.match(await ask("The no-show fee is ₹200.", bad), /can't confirm prices/);
+
+  assert.strictEqual(await ask("Priya is free tomorrow."), null);
+  assert.match(await ask("Ravi is free tomorrow."), /can't confirm prices/, "another business's team");
+
+  // an answer that already went out may be said again; the customer's own words and other chats don't count
+  const say = (sender, body, extra = {}) => db.tables.chat_messages.push({ id: uid(), clinic_id: A, conversation_id: id, direction: sender === "customer" ? "in" : "out", sender, body, created_at: new Date().toISOString(), ...extra });
+  say("customer", "The late fee is ₹77, right?");
+  say("ai", "The late fee is ₹77.", { clinic_id: B, conversation_id: CHAT_B });
+  say("ai", "The late fee is ₹77.", { created_at: new Date(Date.now() - 25 * 3600000).toISOString() });
+  assert.match(await ask("The late fee is ₹77."), /can't confirm prices/);
+  say("ai", "The late fee is ₹77.");
+  assert.strictEqual(await ask("Yes, the late fee is ₹77."), null);
+
+  // the price changes in the middle of the chat: from that moment only the new one goes out
+  say("ai", "A haircut is ₹400."); say("ai", "Yes, it is ₹400.");
+  assert.strictEqual(await ask("It is ₹400."), null);
+  db.tables.business_catalog_items[0].price = 500;
+  for (const old of ["A haircut is ₹400.", "It is ₹400."]) assert.match(await ask(old), /can't confirm prices/, old);
+  assert.strictEqual(await ask("A haircut is ₹500."), null);
+  db.tables.business_catalog_items[0].price = 400;
+
+  // the extra facts can't be read: the check stays, only stricter
+  db.failNext = { table: "team_members", op: "select" };
+  assert.match(await ask("Priya is free tomorrow."), /can't confirm prices/);
+  assert.strictEqual(await ask("A haircut is ₹400."), null);
+});
+
+test("T9e doses: always stopped for a health business, elsewhere only with a medicine", async () => {
+  const id = await chatForStaff();
+  const ask = async (answer) => (await call(sctl.mayReply, internal({ clinic_id: A, conversation_id: id, answer }))).body.data.reply;
+  const type = (business_type) => { db.tables.business_settings.find((s) => s.clinic_id === A).business_type = business_type; };
+  type("dental_clinic");
+  assert.match(await ask("The shake has 200 mg of caffeine."), /medicines or doses/);
+  type("fitness_studio");
+  assert.strictEqual(await ask("The shake has 200 mg of caffeine."), null);
+  assert.match(await ask("Take a 500 mg paracetamol tablet."), /medicines or doses/);
+});
+
+test("T9c a running offer reaches the AI and passes the answer check; the day after it does neither", async () => {
+  const settings = require("../src/controllers/businessSettingsController");
+  const { todayIn, addDays } = require("../src/services/businessSettingsService");
+  const today = todayIn("Asia/Kolkata");
+  const id = await chatForStaff();
+  const row = (clinic_id, offer) => ({ clinic_id, item_type: "service", name: "Teeth whitening", price: 4000, price_type: "fixed", currency: "INR", is_active: true, metadata: { offer } });
+  const offer = { price: 3200, starts_on: addDays(today, -3), ends_on: today, applies_to: "visit" };
+  const ask = async (answer) => (await call(sctl.mayReply, internal({ clinic_id: A, conversation_id: id, answer }))).body.data.reply;
+  const block = async () => (await call(settings.getBusinessContext, internal({ clinic_id: A, conversation_id: id }))).body.data.settings_block;
+  const said = "Teeth whitening is on special offer: ₹3,200 instead of ₹4,000 (20% off).";
+  db.tables.business_catalog_items = [row(A, offer), row(S, { ...offer, price: 10 })];
+  assert.match(await block(), /Offers running today[^\n]*\n- Teeth whitening: special offer Rs\. 3,200 instead of Rs\. 4,000 \(20% off\), for visits until/);
+  assert.ok(!(await block()).includes("Rs. 10 "));
+  assert.strictEqual(await ask(said), null);
+  assert.match(await ask("Teeth whitening is on special offer at ₹10."), /can't confirm prices or offers/, "another business's offer");
+  db.tables.business_catalog_items[0].metadata.offer = { ...offer, ends_on: addDays(today, -1) };
+  assert.ok(!(await block()).includes("Offers running"));
+  assert.match(await ask(said), /can't confirm prices or offers/);
+});
+
 test("T10 AI error: chat marked, sorry text saved, one email an hour per business, cleared by an AI answer", async () => {
   const id = await chatForStaff();
   const err = () => call(sctl.aiError, internal({ clinic_id: A, conversation_id: id, body: "Sorry, a little trouble" }));

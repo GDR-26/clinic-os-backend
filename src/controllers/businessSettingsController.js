@@ -26,10 +26,11 @@ const { sendSuccess, sendError } = require("../utils/response");
 const { createAuditLog, AUDIT_ACTIONS, getClientIp } = require("../middleware/audit");
 const {
   SETTINGS_COLUMNS, ALL_SETTINGS_COLUMNS, DEFAULT_SETTINGS, isUuid, buildSettingsUpdates, toPublicSettings, settingsOptions,
-  todayIn, addDays, checkClosedDate, buildBusinessContext,
+  todayIn, addDays, checkClosedDate, buildBusinessContext, promptSafe, BUSINESS_TYPES,
 } = require("../services/businessSettingsService");
 const { handledBlock } = require("../services/staffChatService");
 const { customerName } = require("../services/aiGuardService");
+const { offersBlock, offerFacts } = require("../services/offerService");
 const { usedByOtherBusiness, NOT_YOURS } = require("../services/calendarRules");
 const { getBookingLinkService } = require("../services/bookingLinkService");
 
@@ -231,17 +232,58 @@ const chatCustomerName = async (clinicId, conversationId) => {
   }
 };
 
+/** The offers running today, for the AI's settings text. "" when none, or when they can't be read (the AI must keep working). */
+const offersNow = async (clinicId, today) => {
+  try {
+    const { data, error } = await supabase.from("business_catalog_items").select("name, price, price_type, currency, is_active, metadata")
+      .eq("clinic_id", clinicId).eq("item_type", "service").eq("is_active", true).order("name", { ascending: true }).limit(500);
+    if (error) throw error;
+    const block = offersBlock(data, today, promptSafe);
+    return block && `\n${block}`;
+  } catch (error) {
+    console.error("business context: offers not read", (error && (error.code || error.name)) || "unknown");
+    return "";
+  }
+};
+
+/** The AI's answers that already went out in this chat (24 hours): a fee it named once may be named again. */
+const answersSent = async (clinicId, conversationId) => {
+  const { data, error } = await supabase.from("chat_messages").select("body, created_at").eq("clinic_id", clinicId).eq("conversation_id", conversationId)
+    .eq("sender", "ai").gte("created_at", new Date(Date.now() - 24 * 3600000).toISOString()).order("created_at", { ascending: false }).limit(10);
+  if (error) throw error;
+  return (data || []).map((m) => m.body || "").join("\n");
+};
+
+/** Names of the team, so that "Priya is free at 4" isn't read as a gift. */
+const teamNames = async (clinicId) => {
+  const { data, error } = await supabase.from("team_members").select("display_name").eq("clinic_id", clinicId).limit(200);
+  if (error) throw error;
+  return (data || []).map((m) => m.display_name).filter(Boolean);
+};
+
+/** A helper fact that can't be read only makes the check stricter: the price list and the settings decide. */
+const orEmpty = async (read, empty) => {
+  try { return await read(); } catch (error) {
+    console.error("answer check: a part not read", (error && (error.code || error.name)) || "unknown");
+    return empty;
+  }
+};
+
 /**
- * What the AI may promise in this chat: the price list, and every word of the business's own settings
+ * What the AI may promise in this chat: the price list, the offers running today, and every word of the business's own settings
  * (the same text the AI got, plus what staff wrote). For the check just before an answer is sent.
+ * found = what the search in the business's documents gave the AI for this answer (from n8n). It is good for fees and
+ * free extras, never for discounts or another price of a listed service: aiGuardService.js keeps them apart.
  */
-const answerFacts = async (clinicId, conversationId) => {
+const answerFacts = async (clinicId, conversationId, found = "") => {
   // all at once: the customer is waiting for the answer
-  const [{ data: clinic, error }, saved, { data: prices, error: priceError }, handled] = await Promise.all([
+  const [{ data: clinic, error }, saved, { data: prices, error: priceError }, handled, sent, people] = await Promise.all([
     supabase.from("clinics").select("id, name, phone, address").eq("id", clinicId).maybeSingle(),
     loadSettings(clinicId),
-    supabase.from("business_catalog_items").select("name, price, price_min, price_max").eq("clinic_id", clinicId).eq("is_active", true).limit(500),
+    supabase.from("business_catalog_items").select("name, price, price_type, price_min, price_max, is_active, metadata").eq("clinic_id", clinicId).eq("is_active", true).limit(500),
     staffHandled(clinicId, conversationId),
+    orEmpty(() => answersSent(clinicId, conversationId), ""),
+    orEmpty(() => teamNames(clinicId), []),
   ]);
   if (error) throw error;
   if (priceError) throw priceError;
@@ -251,7 +293,13 @@ const answerFacts = async (clinicId, conversationId) => {
   const staffWords = handled.split("\n").filter((l) => l.startsWith("Staff: ")).join("\n");
   return {
     prices: prices || [],
+    offers: offerFacts(prices, context.today),
     settingsText: [context.settings_block, staffWords, ...Object.values(context.replies)].join("\n"),
+    // n8n hands the search result over as JSON text: its line breaks are written as \\n
+    documents: typeof found === "string" ? found.slice(0, 12000).replace(/\\n/g, "\n") : "",
+    said: sent,
+    people,
+    health: Boolean((BUSINESS_TYPES[settings.business_type] || BUSINESS_TYPES.other).health),
     phone: settings.handover_phone || (clinic && clinic.phone) || null,
     formal: settings.tone === "formal",
   };
@@ -289,8 +337,9 @@ const getBusinessContext = async (req, res) => {
 
     // all at once: the customer is waiting for the answer
     const chatId = req.body.conversation_id;
-    const [linkCode, handled, name] = await Promise.all([settings.booking_url ? personalCode(id, chatId) : null, staffHandled(id, chatId), chatCustomerName(id, chatId)]);
+    const [linkCode, handled, name, offers] = await Promise.all([settings.booking_url ? personalCode(id, chatId) : null, staffHandled(id, chatId), chatCustomerName(id, chatId), offersNow(id, today)]);
     const context = buildBusinessContext({ clinic, settings, closedDates: closedDates || [], linkCode });
+    context.settings_block += offers;
     context.settings_block += handled; // already in the AI's prompt
     return sendSuccess(res, "Business context", { clinic_id: id, customer_name: name, ...context });
   } catch (error) {

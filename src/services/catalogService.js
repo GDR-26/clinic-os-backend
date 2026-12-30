@@ -13,12 +13,14 @@
  * Used by src/controllers/catalogController.js (app screens + the internal n8n endpoint).
  * The price finder returns the SAME result texts the old n8n "Match Price" code returned
  * (PRICE_RESULT / PRICE_NOT_FOUND / PRICE_MISSING / PRICE_UNCLEAR), so prompt v5 still fits.
+ * Offers (a lower price for some days) follow offerService.js; `today` is the date in the business's time zone.
  * Table rules (live, checked 2026-12-17): price_type fixed | starting_at | range | quote,
  * prices >= 0, price_min <= price_max, duration > 0, item_type service | product | ...
  * ============================================================
  */
 
 const { cleanLine } = require("./businessSettingsService");
+const { savedOffer, offerStatus, runningOffer, offerText } = require("./offerService");
 
 const PRICE_TYPES = {
   fixed: "Fixed price",
@@ -119,8 +121,14 @@ const checkItem = (body, existing = null) => {
   return { row };
 };
 
+/** The offer for the app, with its state today: upcoming | running | ended. */
+const publicOffer = (r, today) => {
+  const o = today ? savedOffer(r) : null;
+  return o ? { ...o, status: offerStatus(o, today) } : null;
+};
+
 /** What the app gets back for one service (no clinic_id). */
-const toPublicItem = (r) => ({
+const toPublicItem = (r, today = null) => ({
   id: r.id,
   name: r.name,
   category: r.category || null,
@@ -133,6 +141,7 @@ const toPublicItem = (r) => ({
   duration_minutes: r.duration_minutes ?? null,
   is_active: r.is_active !== false,
   aliases: Array.isArray(r.metadata && r.metadata.aliases) ? r.metadata.aliases : [],
+  offer: publicOffer(r, today),
   updated_at: r.updated_at || null,
 });
 
@@ -143,8 +152,10 @@ const norm = (s) => " " + String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, "
 const money = (n, currency) => (currency && currency !== "INR" ? `${currency} ` : "Rs. ") + Number(n).toLocaleString("en-IN");
 const CONFIRM = " (final price confirmed after an examination or consultation)";
 
-const priceLine = (r) => {
+const priceLine = (r, today = null) => {
   const p = toPublicItem(r);
+  const offer = runningOffer(r, today);
+  if (offer) return `${p.name}: ${offerText(r, offer)}${p.price_type === "starting_at" ? CONFIRM : ""}`;
   if (p.price_type === "fixed") return p.price == null ? `${p.name}: PRICE_MISSING (no price is listed for this service)` : `${p.name}: fixed price ${money(p.price, p.currency)}`;
   if (p.price_type === "starting_at") return p.price == null ? `${p.name}: PRICE_MISSING (no price is listed for this service)` : `${p.name}: starting from ${money(p.price, p.currency)}${CONFIRM}`;
   if (p.price_type === "range") {
@@ -160,7 +171,7 @@ const priceLine = (r) => {
  * Whole-word match on the service name and its other names; the longest phrase wins
  * ("wisdom tooth extraction" beats "extraction"). Returns one text for the AI.
  */
-const findPrices = (rows, asked) => {
+const findPrices = (rows, asked, today = null) => {
   const q = norm(asked);
   if (q.trim() === "") return "PRICE_NOT_FOUND. No service name was given.";
   const active = (rows || []).filter((r) => r && r.is_active !== false && String(r.name || "").trim() !== "");
@@ -182,7 +193,7 @@ const findPrices = (rows, asked) => {
   const lines = keys.map((key) => {
     const same = active.filter((r) => r.name.trim().toLowerCase() === key);
     if (same.length > 1) return `${same[0].name.trim()}: PRICE_UNCLEAR (the price list has this service more than once; do not quote a number)`;
-    return priceLine(same[0]);
+    return priceLine(same[0], today);
   });
   return "PRICE_RESULT (one line per service found)\n" + lines.join("\n");
 };

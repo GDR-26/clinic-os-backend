@@ -99,3 +99,28 @@ test("G8. nothing to check: no answer, no problem; a formal business gets no smi
   assert.deepStrictEqual(checkAnswer(undefined), { problem: null, reply: null });
   assert.doesNotMatch(checkAnswer("You get 50% off.", { formal: true }).reply, /😊/);
 });
+
+test("G9. an offer that runs today may be said, a wrong service, percentage or price may not", () => {
+  const prices = [{ name: "Teeth whitening", price: 4000, metadata: { aliases: ["bleaching"] } }, { name: "Cleaning", price: 1500 }, { name: "Root canal", price: 3500, metadata: { aliases: ["rct"] } }];
+  const offers = [{ names: ["Teeth whitening", "bleaching"], price: 3200, saving: 800, percent: 20 }];
+  const p = (answer, now = offers) => problem(answer, { prices, offers: now, settingsText: "Business name: Smile" });
+  const good = [
+    "Teeth whitening is on special offer at ₹3,200 instead of ₹4,000 (20% off), for visits until 31 January 2027.",
+    "Yes! We have a special offer right now:\n- Teeth whitening: ₹3,200 instead of ₹4,000",
+    "Yes, there is a discount on bleaching until 31 January 😊", "Teeth whitening: 20% off for all visits until 31 January.",
+    "Whitening is discounted to ₹3,200. You save ₹800.", "Teeth whitening is ₹3,200. That is 20% off.",
+    "Teeth whitening has 20% off. A cleaning is ₹1,500.",
+    "टीथ व्हाइटनिंग पर छूट: ₹3,200",
+  ];
+  for (const a of good) assert.strictEqual(p(a), null, a);
+  const bad = {
+    offer: ["You get 90% off teeth whitening.", "Cleaning has a special offer until 31 January. Teeth whitening is ₹3,200.", "RCT is 20% off, like teeth whitening is ₹3,200? No: 30% off.",
+      "Teeth whitening is ₹3,200. You get 20% off all treatments.", "We have a special discount for you.", "Teeth whitening is ₹3,200 and the check-up is free."],
+    price: ["Teeth whitening is ₹3,100.", "The saving is ₹900 on teeth whitening."],
+  };
+  for (const [kind, list] of Object.entries(bad)) for (const a of list) assert.strictEqual(p(a), kind, a);
+  // the day after the last day: the same words are blocked
+  assert.strictEqual(p(good[0], []), "offer");
+  assert.strictEqual(p("Teeth whitening is ₹3,200.", []), "price");
+  assert.strictEqual(p("Teeth whitening is ₹4,000.", []), null);
+});
