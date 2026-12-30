@@ -27,6 +27,8 @@ const { sendSuccess, sendError } = require("../utils/response");
 const { createAuditLog, AUDIT_ACTIONS, getClientIp } = require("../middleware/audit");
 const { isUuid, cleanBody } = require("../services/chatService");
 const { canWrite, replyWindow, checkStaffMessage, sendOutcome, shownDelivery } = require("../services/staffChatService");
+const { answerFacts } = require("./businessSettingsController");
+const { checkAnswer, clearlyFine } = require("../services/aiGuardService");
 const { fail, ownBusiness, ownChat, activeClinic, staffNames, emailAdmins, lastCustomerMessageAt } = require("./chatController");
 
 const ALERT_EVERY_MS = 60 * 60 * 1000;
@@ -141,6 +143,8 @@ const internalChat = async (req, res) => {
 /**
  * may_reply is false ONLY when a staff member took the chat while the AI was thinking. A handover the
  * AI itself just made must not stop the AI's own "I've passed this to our team" answer.
+ * n8n also sends the finished answer: `reply` is the text to send instead when it promises a discount, a price
+ * that isn't on the list, a dose, a strange link or shows Replyo's inside (aiGuardService.js); null = it is fine.
  */
 const mayReply = async (req, res) => {
   try {
@@ -149,7 +153,15 @@ const mayReply = async (req, res) => {
     const { data, error } = await supabase.from("chat_escalations").select("id, taken_at")
       .eq("clinic_id", c.clinic.id).eq("conversation_id", c.chat.id).eq("status", "open").maybeSingle();
     if (error) throw error;
-    return sendSuccess(res, "May the AI reply?", { may_reply: !(data && data.taken_at) });
+    const mayReplyNow = !(data && data.taken_at);
+    const answer = req.body.answer;
+    let reply = null;
+    if (mayReplyNow && !clearlyFine(answer)) { // prices and settings are only read when the answer names a price, an offer, a link ...
+      const checked = checkAnswer(answer, await answerFacts(c.clinic.id, c.chat.id));
+      reply = checked.reply;
+      if (reply) console.error("ai answer replaced:", checked.problem); // the kind only, never the text
+    }
+    return sendSuccess(res, "May the AI reply?", { may_reply: mayReplyNow, reply });
   } catch (error) {
     return fail(res, "may-reply", error);
   }

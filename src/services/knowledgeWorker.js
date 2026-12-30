@@ -47,6 +47,7 @@
 
 const crypto = require("crypto");
 const os = require("os");
+const { talksToTheAi } = require("./aiGuardService");
 
 const REQUIRED_DIMENSIONS = 1536; // the database column is vector(1536); it cannot be changed here
 const INLINE_TYPES = new Set(["manual", "faq", "text"]);
@@ -101,6 +102,7 @@ const FAIL = {
   FILE_TOO_LARGE: () => new ProcessingFailure("FILE_TOO_LARGE", "The stored file is larger than the allowed size.", true),
   EMPTY_TEXT: () => new ProcessingFailure("EMPTY_TEXT", "No readable text was found in the document.", true),
   CHUNKING: () => new ProcessingFailure("CHUNKING_FAILED", "The document text could not be split into sections.", true),
+  TALKS_TO_AI: () => new ProcessingFailure("TALKS_TO_AI", "The document contains a sentence that gives orders to the AI. Remove it and upload the document again.", true),
   TOO_MANY_CHUNKS: (n, max) =>
     new ProcessingFailure("TOO_MANY_CHUNKS", `The document is too large to process (${n} sections; the maximum is ${max}). Please split it into smaller documents.`, true),
   STORAGE_TEMP: () => new ProcessingFailure("STORAGE_TEMP", "The stored file could not be downloaded. It will be retried.", false),
@@ -366,6 +368,7 @@ const createKnowledgeWorker = ({
       throwIfStopped();
       const { src, inline } = await loadSource(job);
       const { text, storedContent } = await getText(job, src, inline);
+      if (talksToTheAi(text)) throw FAIL.TALKS_TO_AI(); // before any paid call; nothing of it is stored as a section
       throwIfStopped();
       const chunks = makeChunks(text);
       const vectors = await makeEmbeddings(chunks);

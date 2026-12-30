@@ -27,7 +27,8 @@ const validateEmail = (email) => {
     return { valid: false, message: "Email is required." };
   }
 
-  if (!validator.isEmail(email.trim())) {
+  // "<...>"@example.com is a valid address on paper, but nobody has one and it can carry HTML
+  if (!validator.isEmail(email.trim()) || /[<>"]/.test(email)) {
     return { valid: false, message: "Please enter a valid email address." };
   }
 
@@ -81,6 +82,11 @@ const validatePassword = (password) => {
 const validatePhone = (phone) => {
   if (!phone) {
     return { valid: false, message: "Phone number is required." };
+  }
+
+  // Only what people type in a phone number: "<b>9876543210" also has 10 digits, but is HTML
+  if (!/^[\d\s()+.-]{1,30}$/.test(String(phone))) {
+    return { valid: false, message: "Please enter a valid 10-digit Indian phone number." };
   }
 
   // Remove all non-digits

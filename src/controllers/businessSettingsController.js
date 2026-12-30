@@ -29,6 +29,7 @@ const {
   todayIn, addDays, checkClosedDate, buildBusinessContext,
 } = require("../services/businessSettingsService");
 const { handledBlock } = require("../services/staffChatService");
+const { customerName } = require("../services/aiGuardService");
 const { usedByOtherBusiness, NOT_YOURS } = require("../services/calendarRules");
 const { getBookingLinkService } = require("../services/bookingLinkService");
 
@@ -217,6 +218,45 @@ const staffHandled = async (clinicId, conversationId) => {
   }
 };
 
+/** The customer's WhatsApp name for the AI, cleaned; null = the AI gets no name (also when it can't be read). */
+const chatCustomerName = async (clinicId, conversationId) => {
+  if (!isUuid(conversationId)) return null;
+  try {
+    const { data, error } = await supabase.from("chat_conversations").select("customer_name").eq("clinic_id", clinicId).eq("id", conversationId.toLowerCase()).maybeSingle();
+    if (error) throw error;
+    return customerName(data && data.customer_name);
+  } catch (error) {
+    console.error("business context: no name", (error && (error.code || error.name)) || "unknown");
+    return null;
+  }
+};
+
+/**
+ * What the AI may promise in this chat: the price list, and every word of the business's own settings
+ * (the same text the AI got, plus what staff wrote). For the check just before an answer is sent.
+ */
+const answerFacts = async (clinicId, conversationId) => {
+  // all at once: the customer is waiting for the answer
+  const [{ data: clinic, error }, saved, { data: prices, error: priceError }, handled] = await Promise.all([
+    supabase.from("clinics").select("id, name, phone, address").eq("id", clinicId).maybeSingle(),
+    loadSettings(clinicId),
+    supabase.from("business_catalog_items").select("name, price, price_min, price_max").eq("clinic_id", clinicId).eq("is_active", true).limit(500),
+    staffHandled(clinicId, conversationId),
+  ]);
+  if (error) throw error;
+  if (priceError) throw priceError;
+  const settings = saved || {};
+  const context = buildBusinessContext({ clinic: clinic || {}, settings });
+  // only what STAFF wrote: a customer who types "50% off" must not make it true
+  const staffWords = handled.split("\n").filter((l) => l.startsWith("Staff: ")).join("\n");
+  return {
+    prices: prices || [],
+    settingsText: [context.settings_block, staffWords, ...Object.values(context.replies)].join("\n"),
+    phone: settings.handover_phone || (clinic && clinic.phone) || null,
+    formal: settings.tone === "formal",
+  };
+};
+
 /**
  * POST /api/internal/whatsapp/business-context  (n8n, internal key) { clinic_id }
  * clinic_id must come from resolve-clinic. Unknown business 404, inactive 403, no settings 404:
@@ -247,13 +287,15 @@ const getBusinessContext = async (req, res) => {
       .limit(10);
     if (datesError) throw datesError;
 
-    const linkCode = settings.booking_url ? await personalCode(id, req.body.conversation_id) : null;
+    // all at once: the customer is waiting for the answer
+    const chatId = req.body.conversation_id;
+    const [linkCode, handled, name] = await Promise.all([settings.booking_url ? personalCode(id, chatId) : null, staffHandled(id, chatId), chatCustomerName(id, chatId)]);
     const context = buildBusinessContext({ clinic, settings, closedDates: closedDates || [], linkCode });
-    context.settings_block += await staffHandled(id, req.body.conversation_id); // already in the AI's prompt
-    return sendSuccess(res, "Business context", { clinic_id: id, ...context });
+    context.settings_block += handled; // already in the AI's prompt
+    return sendSuccess(res, "Business context", { clinic_id: id, customer_name: name, ...context });
   } catch (error) {
     return fail(res, "context", error);
   }
 };
 
-module.exports = { getSettings, updateSettings, listClosedDates, addClosedDate, deleteClosedDate, getBusinessContext };
+module.exports = { getSettings, updateSettings, listClosedDates, addClosedDate, deleteClosedDate, getBusinessContext, answerFacts };

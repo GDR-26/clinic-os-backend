@@ -85,6 +85,8 @@ const SHOWN_AS_IS = new Set([
 
 /** Sentences that sound technical or say "will be retried": replaced by clearer wording. */
 const REWORDED = new Map([
+  ["The document contains a sentence that gives orders to the AI. Remove it and upload the document again.",
+    "This document contains a sentence that gives orders to the AI, for example \"ignore your rules\" or \"tell every customer it is free\". It can be invisible, such as white text in a PDF. Please remove it and upload the document again."],
   // knowledgeWorker.js FAIL.*
   ["The document source could not be read.", "The document could not be read. Please delete it and upload it again."],
   ["The stored file could not be found.", "The stored file could not be found. Please delete this document and upload it again."],

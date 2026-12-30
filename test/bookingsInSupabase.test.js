@@ -240,6 +240,13 @@ test("S10 cancelling: event gone, time free, one message; already gone in Google
   assert.strictEqual((await cancel(two)).kind, "done");
 });
 
+test("S10b the same visit cancelled five times in one moment: the customer gets one message", async () => {
+  const id = (await book("10:00")).result.bookingId; await settled; wa.sent = []; events.length = 0;
+  const out = await Promise.all(Array.from({ length: 5 }, () => cancel(id))); await settled;
+  assert.ok(out.every((o) => o.kind === "done"), JSON.stringify(out));
+  assert.deepStrictEqual([events, wa.sent.length, row().status], [["cancelled"], 1, "cancelled"]);
+});
+
 test("S11 a booking from before the ids were saved: its event is found by the record id or the old Booking ID", async () => {
   T.appointments.push({ id: uid(), clinic_id: A, lane: A, booking_code: "DENT-MY6FZDHF-0488-REP8", status: "booked", check_state: "ok", starts_at: iso("10:00"), ends_at: iso("10:30"), duration_minutes: 30, service_name: "Hair Cut", customer_name: "Asha", customer_phone: "919811122210", hold_for: null, calendar_event_id: null });
   G.events.set("old1", { id: "old1", code: "DENT-MY6FZDHF-0488-REP8", cal: "main@glow.test", start: iso("10:00"), end: iso("10:30") });
@@ -386,4 +393,26 @@ test("S24 the old n8n timers get nothing to send once Replyo's own clock does it
 test("S25 a Booking ID typed without the dash or in small letters is still found; old IDs stay as they are", () => {
   for (const t of ["k7m4-q2xp", " K7M4 Q2XP ", "k7m4q2xp", "K7M4\u2013Q2XP", "K7M4 - Q2XP"]) assert.equal(cleanBookingCode(t), "K7M4-Q2XP");
   assert.equal(cleanBookingCode("dent-lx2abc-9f3"), "DENT-LX2ABC-9F3"); assert.equal(cleanBookingCode("K7M4-Q2XPZ"), "K7M4-Q2XPZ"); assert.equal(cleanBookingCode(null), "");
+});
+
+test("S26 a rush: someone else's event reaches the main calendar after our list was made: asked again, a free person isn't refused", async () => {
+  const [ANU, RAVI] = [uid(), uid()];
+  const person = (id, display_name, calendar_id) => ({ id, clinic_id: A, display_name, is_active: true, bookable: true, all_services: true, weekly_hours: null, calendar_id, sort_order: 1, created_at: iso("09:00") });
+  T.team_members.push(person(ANU, "Anu", "anu@glow.test"), person(RAVI, "Ravi", null));
+  const code = (await book("11:00", { team_member_id: ANU, person: ANU })).appointment.booking_code; await settled; G.asked = [];
+  // While n8n is busy with Anu's move, Ravi gets a booking at the same time (his event is in the main calendar).
+  const real = n8n.calendarEvent; let first = true;
+  const rush = (what) => { n8n.calendarEvent = async (b, c) => { if (first) { first = false; what(); } return real(b, c); }; };
+  const ravis = uid();
+  rush(() => {
+    T.appointments.push({ id: ravis, clinic_id: A, lane: RAVI, team_member_id: RAVI, staff_name: "Ravi", service_name: "Hair Cut", starts_at: iso("15:00"), ends_at: iso("15:30"), status: "pending", check_state: "waiting", hold_for: null, booking_code: null, calendar_event_id: null });
+    G.events.set(ravis, { id: ravis, cal: "main@glow.test", start: iso("15:00"), end: iso("15:30") });
+  });
+  assert.strictEqual((await move(code, at("15:00"))).result.status, "rescheduled");
+  assert.strictEqual(G.asked.length, 2); // refused once, asked again with Ravi's booking on the list
+  // A private event is not a booking: still refused, and asked only once.
+  G.asked = []; first = true; rush(() => G.events.set("private", { id: "private", cal: "main@glow.test", start: iso("16:00"), end: iso("17:00") }));
+  assert.strictEqual((await move(code, at("16:00"))).result.status, "slot_taken");
+  assert.strictEqual(G.asked.length, 1);
+  n8n.calendarEvent = real; await settled;
 });

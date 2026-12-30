@@ -67,7 +67,8 @@ const cleanBody = (v) => {
 /** The WhatsApp profile name: one line, cut to 80 characters; empty = not saved. */
 const cleanName = (v) => {
   if (typeof v !== "string") return null;
-  const name = v.replace(ANY_CONTROL, " ").replace(/\s+/g, " ").trim();
+  // < > { } are dropped: the customer chooses this name, and it is shown to staff and in emails
+  const name = v.replace(ANY_CONTROL, " ").replace(/[<>{}]/g, "").replace(/\s+/g, " ").trim();
   return name ? Array.from(name).slice(0, MAX_NAME).join("") : null;
 };
 
@@ -146,6 +147,14 @@ const waitingReply = ({ handoverPhone = null, emergencyNote = null } = {}) => {
   return `Your chat is paused until our team contacts you. They have your messages and will get back to you soon.${emergency}${handoverPhone ? ` You can also call us on ${handoverPhone}.` : ""}`;
 };
 
+// ── too many messages from one customer ──
+// Every message starts the AI, which costs money. Counted here because n8n forgets between runs.
+const MAX_MESSAGES_PER_HOUR = 30;
+const tooManyReply = ({ handoverPhone = null, emergencyNote = null } = {}) => {
+  const emergency = emergencyNote ? ` ${emergencyNote}` : " If this is an emergency, please contact your nearest emergency service.";
+  return `You've sent a lot of messages in a short time, so our assistant is taking a break. Please try again in an hour.${emergency}${handoverPhone ? ` You can also call us on ${handoverPhone}.` : ""}`;
+};
+
 // ── a customer writes again while waiting ──
 const WAITING_REPLY_EVERY_MS = 3 * 60 * 60 * 1000; // the paused text: at most once per 3 hours per chat
 const WROTE_AGAIN_EVERY_MS = 60 * 60 * 1000;       // the "wrote again" staff email: at most once per hour per handover
@@ -211,6 +220,8 @@ module.exports = {
   checkEscalation, 
   handoverReply,
   waitingReply,
+  MAX_MESSAGES_PER_HOUR,
+  tooManyReply,
   waitingReplyDue,
   wroteAgainDue,
   WAITING_REPLY_EVERY_MS,
