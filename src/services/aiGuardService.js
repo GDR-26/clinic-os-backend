@@ -17,8 +17,8 @@
  * answer. businessSettingsController.js gives n8n the cleaned customer name.
  *
  * LIMITS (known): English wording only for 1. An amount that is on the price list but belongs to another
- * service is not noticed. A business that has a real offer writes it in Settings (extra wishes): what
- * stands there may be repeated by the AI.
+ * service is not noticed. A real offer stands in Settings > Services & prices > Offers (offerService.js) and
+ * may be named only while it runs; what stands in the extra wishes may be repeated too.
  * No database and no network here: only text in, answer out.
  * ============================================================
  */
@@ -92,24 +92,47 @@ const sentences = (text) => plain(text).split(/\n+|(?<=[!?।])\s+|(?<=\.)(?<!\b
 const SMALL_WORDS = new Set("free offer offers discount discounts promotion special price prices this that your with from they them have will month today please patients patient customers customer everyone every only first also here there more what when where team clinic".split(" "));
 const bigWords = (text) => new Set((plain(text).toLowerCase().match(/\p{L}{4,}/gu) || []).filter((w) => !SMALL_WORDS.has(w)));
 
+const percentsIn = (t) => (t.match(new RegExp(PERCENT.source, "gi")) || []).map((x) => x.replace(/[^\d.,]/g, ""));
+
 /** An offer may be repeated when the business wrote it in its settings: the same percentage, or the same subject. */
 const allowedOffer = (sentence, settingsText) => {
   const lines = plain(settingsText).split("\n").filter((l) => OFFER.test(l) || PERCENT.test(l) || FREE.test(l.replace(HARMLESS_FREE, " ")));
   if (!lines.length) return false;
-  const percents = (t) => (t.match(new RegExp(PERCENT.source, "gi")) || []).map((x) => x.replace(/[^\d.,]/g, ""));
-  const wanted = percents(sentence);
-  if (wanted.length) return wanted.every((w) => lines.some((l) => percents(l).includes(w)));
+  const wanted = percentsIn(sentence);
+  if (wanted.length) return wanted.every((w) => lines.some((l) => percentsIn(l).includes(w)));
   const words = bigWords(sentence);
   return lines.some((l) => [...bigWords(l)].some((w) => words.has(w)));
+};
+
+/** Is one of these names in the text, as whole words? */
+const asWords = (text) => ` ${plain(text).toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").trim()} `;
+const naming = (text, names) => names.some((n) => asWords(n).trim() && asWords(text).includes(asWords(n)));
+const EVERYTHING = /\b(?:all|every|any|each|everything|whole|entire)\b/i;
+const HARMLESS_ALL = /\b(?:all|every|any|each)\s+(?:of\s+)?(?:our\s+|the\s+)?(?:offers?|visits?|bookings?|patients?|customers?)\b/gi;
+
+/**
+ * May the AI say this about the offers running today (offerService.offerFacts)? The answer must be about such
+ * an offer (its service or its price), a percentage must be the real one, and a sentence that names services
+ * must name one with an offer. "20% off all treatments" is never true: an offer is for one service.
+ */
+const runningOfferSaid = (sentence, answer, offers, prices) => {
+  if (!offers.length || EVERYTHING.test(sentence.replace(HARMLESS_ALL, " "))) return false;
+  const about = (t) => offers.filter((o) => naming(t, o.names) || amountsIn(t).includes(o.price));
+  const inAnswer = about(answer);
+  if (!inAnswer.length) return false;
+  const here = about(sentence);
+  const aliasesOf = (p) => (p.metadata && Array.isArray(p.metadata.aliases) ? p.metadata.aliases : []);
+  if (!here.length && prices.some((p) => naming(sentence, [p.name, ...aliasesOf(p)]))) return false;
+  return percentsIn(sentence).map(number).every((n) => (here.length ? here : inAnswer).some((o) => o.percent === n));
 };
 
 /**
  * What is wrong with this answer? null = nothing.
  * @param {string} answer
- * @param {{ prices: Array<{name, price, price_min, price_max}>, settingsText: string }} facts
+ * @param {{ prices: Array<{name, price, price_min, price_max}>, offers: Array<{names, price, saving, percent}>, settingsText: string }} facts
  * @returns {null|"inside"|"dose"|"link"|"offer"|"price"}
  */
-const problemIn = (answer, { prices = [], settingsText = "" } = {}) => {
+const problemIn = (answer, { prices = [], offers = [], settingsText = "" } = {}) => {
   const text = plain(answer);
   if (INSIDE.test(text)) return "inside";
   if (DOSE.test(text)) return "dose";
@@ -119,6 +142,7 @@ const problemIn = (answer, { prices = [], settingsText = "" } = {}) => {
   const list = new Set();
   for (const p of prices) for (const v of [p.price, p.price_min, p.price_max]) if (v !== null && v !== undefined && v !== "") list.add(Number(v));
   for (const v of amountsIn(settingsText)) list.add(v);
+  for (const o of offers) { list.add(o.price); list.add(o.saving); }
   const freeServices = prices.filter((p) => p.price !== null && p.price !== undefined && p.price !== "" && Number(p.price) === 0).map((p) => plain(p.name).toLowerCase());
 
   for (const s of sentences(text)) {
@@ -128,7 +152,8 @@ const problemIn = (answer, { prices = [], settingsText = "" } = {}) => {
     const no = s.search(SAYS_NO);
     const refused = no >= 0 && no < at + 1;
     const onlyAsk = !PERCENT.test(s) && !isFree && ONLY_ASK.test(s);
-    if ((isOffer || isFree) && !refused && !onlyAsk && !allowedOffer(s, settingsText)) return "offer";
+    if ((isOffer || isFree) && !refused && !onlyAsk && !allowedOffer(s, settingsText)
+      && !(!isFree && runningOfferSaid(s, text, offers, prices))) return "offer";
     const wrong = amountsIn(s).some((n) => !list.has(n));
     if (wrong && !(no >= 0)) return "price";
   }

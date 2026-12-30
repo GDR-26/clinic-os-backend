@@ -859,6 +859,26 @@ test("T9b may-reply checks the finished answer: a discount nobody wrote is repla
   assert.match((await ask("You get 40% off.")).reply, /can't confirm prices or offers/);
 });
 
+test("T9c a running offer reaches the AI and passes the answer check; the day after it does neither", async () => {
+  const settings = require("../src/controllers/businessSettingsController");
+  const { todayIn, addDays } = require("../src/services/businessSettingsService");
+  const today = todayIn("Asia/Kolkata");
+  const id = await chatForStaff();
+  const row = (clinic_id, offer) => ({ clinic_id, item_type: "service", name: "Teeth whitening", price: 4000, price_type: "fixed", currency: "INR", is_active: true, metadata: { offer } });
+  const offer = { price: 3200, starts_on: addDays(today, -3), ends_on: today, applies_to: "visit" };
+  const ask = async (answer) => (await call(sctl.mayReply, internal({ clinic_id: A, conversation_id: id, answer }))).body.data.reply;
+  const block = async () => (await call(settings.getBusinessContext, internal({ clinic_id: A, conversation_id: id }))).body.data.settings_block;
+  const said = "Teeth whitening is on special offer: ₹3,200 instead of ₹4,000 (20% off).";
+  db.tables.business_catalog_items = [row(A, offer), row(S, { ...offer, price: 10 })];
+  assert.match(await block(), /Offers running today[^\n]*\n- Teeth whitening: special offer Rs\. 3,200 instead of Rs\. 4,000 \(20% off\), for visits until/);
+  assert.ok(!(await block()).includes("Rs. 10 "));
+  assert.strictEqual(await ask(said), null);
+  assert.match(await ask("Teeth whitening is on special offer at ₹10."), /can't confirm prices or offers/, "another business's offer");
+  db.tables.business_catalog_items[0].metadata.offer = { ...offer, ends_on: addDays(today, -1) };
+  assert.ok(!(await block()).includes("Offers running"));
+  assert.match(await ask(said), /can't confirm prices or offers/);
+});
+
 test("T10 AI error: chat marked, sorry text saved, one email an hour per business, cleared by an AI answer", async () => {
   const id = await chatForStaff();
   const err = () => call(sctl.aiError, internal({ clinic_id: A, conversation_id: id, body: "Sorry, a little trouble" }));

@@ -7,6 +7,8 @@
  *                                                   price_min, price_max, duration_minutes, aliases, is_active }
  *   PUT    /api/clinic/services/:id      admin   (only the fields sent change)
  *   DELETE /api/clinic/services/:id      admin
+ *   PUT    /api/clinic/services/:id/offer   admin   { price, starts_on, ends_on, applies_to: "visit" | "booking" }
+ *   DELETE /api/clinic/services/:id/offer   admin
  *   POST   /api/internal/whatsapp/service-prices   n8n only (internal key) { clinic_id, service }
  *
  * WHY THIS FILE EXISTS:
@@ -25,7 +27,8 @@
 const supabase = require("../config/supabase");
 const { sendSuccess, sendError } = require("../utils/response");
 const { createAuditLog, AUDIT_ACTIONS, getClientIp } = require("../middleware/audit");
-const { isUuid } = require("../services/businessSettingsService");
+const { isUuid, todayIn, DEFAULT_SETTINGS } = require("../services/businessSettingsService");
+const { checkOffer, offerConflict } = require("../services/offerService");
 const { ITEM_COLUMNS, MAX_ITEMS, checkItem, toPublicItem, sameName, findPrices } = require("../services/catalogService");
 
 const businessId = (req, res) => {
@@ -51,6 +54,13 @@ const listRows = async (clinicId) => {
   return data || [];
 };
 
+/** Today's date where the business is: offers start and end by it. */
+const businessToday = async (clinicId) => {
+  const { data, error } = await supabase.from("business_settings").select("timezone").eq("clinic_id", clinicId).maybeSingle();
+  if (error) throw error;
+  return todayIn((data && data.timezone) || DEFAULT_SETTINGS.timezone);
+};
+
 const audit = (req, clinicId, details) => createAuditLog({
   action: AUDIT_ACTIONS.CLINIC_SETTINGS_CHANGED,
   userId: req.user.id,
@@ -64,8 +74,8 @@ const listServices = async (req, res) => {
   const clinicId = businessId(req, res);
   if (!clinicId) return undefined;
   try {
-    const rows = await listRows(clinicId);
-    return sendSuccess(res, "Services", { services: rows.slice(0, MAX_ITEMS).map(toPublicItem), max: MAX_ITEMS });
+    const [rows, today] = await Promise.all([listRows(clinicId), businessToday(clinicId)]);
+    return sendSuccess(res, "Services", { services: rows.slice(0, MAX_ITEMS).map((r) => toPublicItem(r, today)), max: MAX_ITEMS, today });
   } catch (error) {
     return fail(res, "list", error);
   }
@@ -129,6 +139,9 @@ const updateService = async (req, res) => {
     if (!existing) return sendError(res, "Service not found.", 404);
     const { row, error: problem } = checkItem(req.body, existing);
     if (problem) return sendError(res, problem, 400);
+    const today = await businessToday(clinicId);
+    const conflict = offerConflict({ ...existing, ...row }, today);
+    if (conflict) return sendError(res, conflict, 409);
     if (row.name && !sameName(row.name, existing.name)) {
       const rows = await listRows(clinicId);
       if (rows.some((r) => r.id !== id && sameName(r.name, row.name))) return sendError(res, "A service with this name already exists.", 409);
@@ -143,7 +156,7 @@ const updateService = async (req, res) => {
     if (error || !data) throw error || new Error("not saved");
 
     await audit(req, clinicId, { changed: data.name, fields: Object.keys(row) });
-    return sendSuccess(res, "Service saved.", { service: toPublicItem(data) });
+    return sendSuccess(res, "Service saved.", { service: toPublicItem(data, today) });
   } catch (error) {
     return fail(res, "update", error);
   }
@@ -172,6 +185,58 @@ const deleteService = async (req, res) => {
   }
 };
 
+/** Saves metadata.offer of one own service (null = remove it); the other names stay as they are. */
+const saveOffer = async (clinicId, existing, offer) => {
+  const metadata = { ...(existing.metadata || {}) };
+  if (offer) metadata.offer = offer; else delete metadata.offer;
+  const { data, error } = await supabase
+    .from("business_catalog_items")
+    .update({ metadata, updated_at: new Date().toISOString() })
+    .eq("id", existing.id)
+    .eq("clinic_id", clinicId)
+    .select(ITEM_COLUMNS)
+    .single();
+  if (error || !data) throw error || new Error("not saved");
+  return data;
+};
+
+/** PUT /api/clinic/services/:id/offer (admin): adds the offer or replaces it. */
+const setOffer = async (req, res) => {
+  const clinicId = businessId(req, res);
+  if (!clinicId) return undefined;
+  const id = req.params && req.params.id;
+  if (!isUuid(id)) return sendError(res, "Invalid service id.", 400);
+  try {
+    const [existing, today] = await Promise.all([findOwn(clinicId, id), businessToday(clinicId)]);
+    if (!existing) return sendError(res, "Service not found.", 404);
+    const { value, error: problem } = checkOffer(req.body, existing, today);
+    if (problem) return sendError(res, problem, 400);
+    const data = await saveOffer(clinicId, existing, value);
+    await audit(req, clinicId, { offer_saved: data.name, ...value });
+    return sendSuccess(res, "Offer saved.", { service: toPublicItem(data, today) });
+  } catch (error) {
+    return fail(res, "offer", error);
+  }
+};
+
+/** DELETE /api/clinic/services/:id/offer (admin) */
+const removeOffer = async (req, res) => {
+  const clinicId = businessId(req, res);
+  if (!clinicId) return undefined;
+  const id = req.params && req.params.id;
+  if (!isUuid(id)) return sendError(res, "Invalid service id.", 400);
+  try {
+    const [existing, today] = await Promise.all([findOwn(clinicId, id), businessToday(clinicId)]);
+    if (!existing) return sendError(res, "Service not found.", 404);
+    if (!existing.metadata || !existing.metadata.offer) return sendError(res, "This service has no offer.", 404);
+    const data = await saveOffer(clinicId, existing, null);
+    await audit(req, clinicId, { offer_removed: data.name });
+    return sendSuccess(res, "Offer removed.", { service: toPublicItem(data, today) });
+  } catch (error) {
+    return fail(res, "offer remove", error);
+  }
+};
+
 /**
  * POST /api/internal/whatsapp/service-prices  (n8n, internal key) { clinic_id, service }
  * clinic_id must come from resolve-clinic. Returns { result } with the same texts as the old
@@ -189,11 +254,11 @@ const servicePrices = async (req, res) => {
     if (!clinic) return sendError(res, "Clinic not found.", 404);
     if (clinic.status !== "active") return sendError(res, "Clinic is not active.", 403);
 
-    const rows = await listRows(id);
-    return sendSuccess(res, "Service prices", { result: findPrices(rows, String(service || "").slice(0, 200)) });
+    const [rows, today] = await Promise.all([listRows(id), businessToday(id)]);
+    return sendSuccess(res, "Service prices", { result: findPrices(rows, String(service || "").slice(0, 200), today) });
   } catch (error) {
     return fail(res, "prices", error);
   }
 };
 
-module.exports = { listServices, addService, updateService, deleteService, servicePrices };
+module.exports = { listServices, addService, updateService, deleteService, setOffer, removeOffer, servicePrices };

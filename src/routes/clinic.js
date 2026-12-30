@@ -36,6 +36,8 @@ router.get("/services", catalogController.listServices);
 router.post("/services", requireAdmin, catalogController.addService);
 router.put("/services/:id", requireAdmin, catalogController.updateService);
 router.delete("/services/:id", requireAdmin, catalogController.deleteService);
+router.put("/services/:id/offer", requireAdmin, catalogController.setOffer);
+router.delete("/services/:id/offer", requireAdmin, catalogController.removeOffer);
 
 // Team members (multi-staff Part 1): who takes bookings, their hours, days off and services
 router.get("/team", teamController.listTeam);

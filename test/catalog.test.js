@@ -286,3 +286,104 @@ test("C9 route wiring: changes need requireAdmin; the AI price lookup needs the 
   assert.ok(prices);
   assert.strictEqual(prices.route.stack[0].handle, internalAuth);
 });
+
+// ── offers (offerService.js) ──
+
+const offers = require("../src/services/offerService");
+const { todayIn, addDays, promptSafe } = require("../src/services/businessSettingsService");
+const TODAY = todayIn("Asia/Kolkata");
+const OFFER = { price: 2800, starts_on: TODAY, ends_on: addDays(TODAY, 10), applies_to: "visit" };
+const rct = (extra = {}) => svcRow(RCT_A, CLINIC_A, "Root canal", { price: 3500, price_type: "starting_at", ...extra });
+const JAN = { price: 3200, starts_on: "2027-01-01", ends_on: "2027-01-31", applies_to: "visit" };
+const whitening = (offer = JAN, extra = {}) => svcRow("w", CLINIC_A, "Teeth whitening", { price: 4000, metadata: { aliases: ["whitening"], offer }, ...extra });
+
+test("O1 an offer counts from its first to its last day, both included, and never without a date", () => {
+  for (const [day, on] of [["2026-12-31", false], ["2027-01-01", true], ["2027-01-31", true], ["2027-02-01", false], [undefined, false], [null, false]]) {
+    const text = svc.findPrices([whitening()], "whitening", day);
+    assert.strictEqual(text.includes("3,200"), on, String(day));
+    assert.ok(text.includes("4,000"));
+    assert.strictEqual(offers.offersBlock([whitening()], day, promptSafe) !== "", on);
+    assert.strictEqual(offers.offerFacts([whitening()], day).length, on ? 1 : 0);
+  }
+  assert.strictEqual(svc.findPrices([whitening()], "whitening", "2027-02-01"), svc.findPrices([whitening(undefined, { metadata: { aliases: ["whitening"] } })], "whitening"), "after the end: exactly the normal text");
+});
+
+test("O2 the text says what the last day means; the percentage only when it is a whole number", () => {
+  assert.strictEqual(svc.findPrices([whitening()], "whitening", "2027-01-15").split("\n")[1],
+    "Teeth whitening: special offer Rs. 3,200 instead of Rs. 4,000 (20% off), for visits until 31 January 2027; later visits pay the normal price");
+  assert.match(svc.findPrices([whitening({ ...JAN, applies_to: "booking" })], "whitening", "2027-01-15"), /for everyone who books by 31 January 2027, also when the visit is later$/);
+  const odd = svc.findPrices([rct({ metadata: { offer: { ...JAN, price: 2999 } } })], "root canal", "2027-01-15");
+  assert.match(odd, /special offer starting from Rs\. 2,999 instead of starting from Rs\. 3,500, for visits until .*\(final price confirmed/);
+  assert.ok(!odd.includes("%"));
+});
+
+test("O3 no offer when the service is off, its price type changed, its price fell or the saved offer is damaged", () => {
+  for (const row of [whitening(JAN, { is_active: false }), whitening(JAN, { price_type: "quote" }), whitening(JAN, { price: 3200 }), whitening(JAN, { price: null }),
+    whitening({ ...JAN, ends_on: "31-01-2027" }), whitening({ ...JAN, price: "3200" }), whitening({ ...JAN, applies_to: "x" }), whitening("free")]) {
+    assert.strictEqual(offers.runningOffer(row, "2027-01-15"), null, JSON.stringify(row));
+  }
+});
+
+test("O4 checking an offer: lower than the normal price, real days, a clear meaning of the last day", () => {
+  const ok = offers.checkOffer({ ...JAN, clinic_id: CLINIC_B, status: "running" }, rct(), "2026-12-30");
+  assert.deepStrictEqual(ok, { value: JAN });
+  assert.ok(offers.checkOffer({ ...JAN, price: 1.15 }, rct(), "2026-12-30").value);
+  for (const bad of [null, [], {}, { ...JAN, price: 3500 }, { ...JAN, price: 0 }, { ...JAN, price: "3200" }, { ...JAN, price: 9.999 }, { ...JAN, price: NaN },
+    { ...JAN, starts_on: "2027-02-30" }, { ...JAN, ends_on: "2026-12-31" }, { ...JAN, starts_on: "2026-12-01", ends_on: "2026-12-29" }, { ...JAN, ends_on: "2028-06-01" },
+    { ...JAN, starts_on: "2028-06-01", ends_on: "2028-06-02" }, { ...JAN, applies_to: undefined }]) {
+    assert.ok(offers.checkOffer(bad, rct(), "2026-12-30").error, JSON.stringify(bad));
+  }
+  for (const row of [rct({ price_type: "quote", price: null }), rct({ price_type: "range", price: null, price_min: 1, price_max: 9000 })]) assert.ok(offers.checkOffer(JAN, row, "2026-12-30").error);
+});
+
+test("O5 save, list, use on WhatsApp and remove an offer; the other names stay; it is written in the history", async () => {
+  const saved = await call(ctl.setOffer, req({ params: { id: RCT_A }, body: { ...OFFER, clinic_id: CLINIC_B } }));
+  assert.strictEqual(saved.statusCode, 200);
+  assert.deepStrictEqual(saved.body.data.service.offer, { ...OFFER, status: "running" });
+  assert.deepStrictEqual(byId(RCT_A).metadata, { aliases: ["rct", "root canal treatment"], offer: OFFER });
+  assert.strictEqual(audits.at(-1).details.offer_saved, "Root canal");
+  const list = (await call(ctl.listServices, req())).body.data;
+  assert.strictEqual(list.today, TODAY);
+  assert.strictEqual(list.services.find((s) => s.id === RCT_A).offer.status, "running");
+  assert.strictEqual(list.services.find((s) => s.id === WISDOM_A).offer, null);
+  const ask = async (clinic_id) => (await call(ctl.servicePrices, { body: { clinic_id, service: "root canal" } })).body.data.result;
+  assert.match(await ask(CLINIC_A), /special offer starting from Rs\. 2,800/);
+  assert.ok(!(await ask(CLINIC_B)).includes("offer"), "another business hears nothing about it");
+  // editing the other names keeps the offer
+  await call(ctl.updateService, req({ params: { id: RCT_A }, body: { aliases: ["canal"] } }));
+  assert.deepStrictEqual(byId(RCT_A).metadata, { aliases: ["canal"], offer: OFFER });
+  const gone = await call(ctl.removeOffer, req({ params: { id: RCT_A } }));
+  assert.strictEqual(gone.statusCode, 200);
+  assert.deepStrictEqual(byId(RCT_A).metadata, { aliases: ["canal"] });
+  assert.strictEqual((await call(ctl.removeOffer, req({ params: { id: RCT_A } }))).statusCode, 404);
+});
+
+test("O6 another business's service: no offer can be set or removed; bad input 400", async () => {
+  byId(HAIR_B).metadata = { offer: { ...OFFER, price: 1000 } };
+  assert.strictEqual((await call(ctl.setOffer, req({ params: { id: HAIR_B }, body: { ...OFFER, price: 1 } }))).statusCode, 404);
+  assert.strictEqual((await call(ctl.removeOffer, req({ params: { id: HAIR_B } }))).statusCode, 404);
+  assert.strictEqual(byId(HAIR_B).metadata.offer.price, 1000);
+  assert.strictEqual((await call(ctl.setOffer, req({ params: { id: "x" }, body: OFFER }))).statusCode, 400);
+  assert.strictEqual((await call(ctl.setOffer, req({ params: { id: RCT_A }, body: { ...OFFER, price: 99999 } }))).statusCode, 400);
+  assert.strictEqual((await call(ctl.setOffer, req({ clinicId: null, params: { id: RCT_A }, body: OFFER }))).statusCode, 400);
+});
+
+test("O7 a new normal price that no longer fits a current offer is refused; an ended offer is no problem", async () => {
+  byId(RCT_A).metadata.offer = OFFER;
+  for (const body of [{ price: 2800 }, { price_type: "quote" }]) {
+    assert.strictEqual((await call(ctl.updateService, req({ params: { id: RCT_A }, body }))).statusCode, 409);
+  }
+  assert.strictEqual(byId(RCT_A).price, 3500);
+  assert.strictEqual((await call(ctl.updateService, req({ params: { id: RCT_A }, body: { price: 3000 } }))).statusCode, 200);
+  byId(RCT_A).metadata.offer = { ...OFFER, starts_on: addDays(TODAY, -9), ends_on: addDays(TODAY, -1) };
+  assert.strictEqual((await call(ctl.updateService, req({ params: { id: RCT_A }, body: { price: 2000 } }))).statusCode, 200);
+});
+
+test("O8 only admins can set or remove an offer", () => {
+  const { requireAdmin } = require("../src/middleware/role");
+  const router = require("../src/routes/clinic");
+  for (const m of ["put", "delete"]) {
+    const layer = router.stack.find((l) => l.route && l.route.path === "/services/:id/offer" && l.route.methods[m]);
+    assert.ok(layer && layer.route.stack.some((s) => s.handle === requireAdmin), m);
+  }
+});
